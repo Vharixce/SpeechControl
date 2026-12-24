@@ -1,0 +1,42 @@
+// Geen consolevenster in de release-versie
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod agent;
+mod api;
+mod audio;
+mod commands;
+mod config;
+mod engine;
+mod history;
+mod input;
+mod realtime;
+mod speech;
+mod uia;
+mod ui;
+mod vision;
+mod win;
+
+use std::sync::Arc;
+
+fn main() -> eframe::Result {
+    win::set_dpi_aware();
+    win::start_focus_tracker();
+    history::load_saved();
+
+    let shared = Arc::new(engine::Shared::default());
+    *shared.cfg.write().unwrap() = config::Config::load();
+    let tx = engine::start(shared.clone());
+
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("SpraakTool")
+            .with_inner_size([600.0, 720.0])
+            .with_min_inner_size([440.0, 360.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "SpraakTool",
+        options,
+        Box::new(move |cc| Ok(Box::new(ui::App::new(cc, shared, tx)))),
+    )
+}

@@ -1,0 +1,193 @@
+//! Kleine Windows-hulpfuncties: focus, muis, toetsstatus, geluid.
+
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{HWND, POINT};
+use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
+use windows_sys::Win32::System::Diagnostics::Debug::Beep;
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
+    SetCursorPos, SetForegroundWindow, WindowFromPoint,
+};
+
+pub fn set_dpi_aware() {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+/// Het laatste venster van een ándere app dat de focus had.
+static LAST_EXTERNAL: AtomicIsize = AtomicIsize::new(0);
+
+fn window_pid(h: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(h, &mut pid) };
+    pid
+}
+
+/// Houdt in de achtergrond bij welk venster (buiten dit programma) als laatste actief was,
+/// zodat getypte tekst daar terechtkomt, ook als je op de knop in SpraakTool klikte.
+pub fn start_focus_tracker() {
+    let me = std::process::id();
+    std::thread::spawn(move || {
+        loop {
+            let h = unsafe { GetForegroundWindow() };
+            if !h.is_null() && window_pid(h) != me {
+                LAST_EXTERNAL.store(h as isize, Ordering::Relaxed);
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    });
+}
+
+/// Zorgt dat het doelvenster de focus heeft (als SpraakTool zelf nu voorop staat).
+pub fn ensure_target_focus() {
+    let me = std::process::id();
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_null() || window_pid(fg) == me {
+        let t = LAST_EXTERNAL.load(Ordering::Relaxed) as HWND;
+        if !t.is_null() && unsafe { IsWindow(t) } != 0 {
+            unsafe { SetForegroundWindow(t) };
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+}
+
+/// Het hoofdvenster onder de muis (als het niet van SpraakTool zelf is): (x, y, venster).
+pub fn window_under_cursor() -> Option<(i32, i32, isize)> {
+    let (x, y) = cursor_pos();
+    let h = unsafe { WindowFromPoint(POINT { x, y }) };
+    if h.is_null() {
+        return None;
+    }
+    let root = unsafe { GetAncestor(h, GA_ROOT) };
+    let root = if root.is_null() { h } else { root };
+    if window_pid(root) == std::process::id() {
+        return None;
+    }
+    Some((x, y, root as isize))
+}
+
+/// Hoofdvenster op punt (x, y).
+pub fn root_at(x: i32, y: i32) -> isize {
+    let h = unsafe { WindowFromPoint(POINT { x, y }) };
+    if h.is_null() {
+        return 0;
+    }
+    let root = unsafe { GetAncestor(h, GA_ROOT) };
+    (if root.is_null() { h } else { root }) as isize
+}
+
+pub fn root_under_cursor() -> isize {
+    let (x, y) = cursor_pos();
+    root_at(x, y)
+}
+
+pub fn last_external() -> isize {
+    LAST_EXTERNAL.load(Ordering::Relaxed)
+}
+
+pub fn is_own_window(h: isize) -> bool {
+    window_pid(h as HWND) == std::process::id()
+}
+
+/// De Windows-taakbalk.
+pub fn taskbar() -> isize {
+    let class: Vec<u16> = "Shell_TrayWnd\0".encode_utf16().collect();
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW(class.as_ptr(), std::ptr::null()) as isize }
+}
+
+pub fn foreground_window() -> isize {
+    unsafe { GetForegroundWindow() as isize }
+}
+
+/// Wacht tot Ctrl/Alt/Shift/Win losgelaten zijn (anders botst getypte tekst met de sneltoets).
+pub fn wait_modifiers_released() {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        let down = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
+            .iter()
+            .any(|vk| unsafe { GetAsyncKeyState(*vk as i32) } as u16 & 0x8000 != 0);
+        if !down {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub fn cursor_pos() -> (i32, i32) {
+    let mut p = POINT { x: 0, y: 0 };
+    unsafe { GetCursorPos(&mut p) };
+    (p.x, p.y)
+}
+
+pub fn set_cursor_pos(x: i32, y: i32) {
+    unsafe { SetCursorPos(x, y) };
+}
+
+pub fn beep(freq: u32, ms: u32) {
+    std::thread::spawn(move || unsafe {
+        Beep(freq, ms);
+    });
+}
+
+/// Speel een WAV-bestand (in geheugen) af; blokkeert tot het klaar of gestopt is.
+pub fn play_wav_sync(wav: &[u8]) {
+    unsafe {
+        PlaySoundW(wav.as_ptr() as *const u16, std::ptr::null_mut(), SND_MEMORY | SND_SYNC | SND_NODEFAULT);
+    }
+}
+
+pub fn stop_sound() {
+    unsafe {
+        PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0);
+    }
+}
+
+/// Lokale datum+tijd: ("2026-12-24 20:50:01", "2026-12-24_20-50-01").
+pub fn local_stamp() -> (String, String) {
+    let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st) };
+    let d = format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay);
+    (
+        format!("{d} {:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond),
+        format!("{d}_{:02}-{:02}-{:02}", st.wHour, st.wMinute, st.wSecond),
+    )
+}
+
+/// Lokale tijd als "uu:mm:ss".
+pub fn local_time() -> String {
+    let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st) };
+    format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
+}
+
+/// Maakt de groottes in een WAV-header kloppend (sommige API's sturen "onbekend").
+pub fn fix_wav_header(mut wav: Vec<u8>) -> Vec<u8> {
+    if wav.len() < 12 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return wav;
+    }
+    let len = wav.len();
+    let riff = (len - 8) as u32;
+    wav[4..8].copy_from_slice(&riff.to_le_bytes());
+    let mut pos = 12;
+    while pos + 8 <= len {
+        let id = [wav[pos], wav[pos + 1], wav[pos + 2], wav[pos + 3]];
+        let size = u32::from_le_bytes([wav[pos + 4], wav[pos + 5], wav[pos + 6], wav[pos + 7]]) as usize;
+        if &id == b"data" {
+            let real = len - (pos + 8);
+            if size == 0 || size > real {
+                wav[pos + 4..pos + 8].copy_from_slice(&(real as u32).to_le_bytes());
+            }
+            break;
+        }
+        pos += 8 + size + (size & 1);
+    }
+    wav
+}

@@ -1,0 +1,45 @@
+# SpraakTool
+
+A small Windows program (~7 MB, Rust) for dictation (speech → text, typed into any program, like Win+H), reading text aloud (text → speech), and voice commands/macros.
+
+## Getting started
+Double-click `SpraakTool.exe`. Under **Settings**, enter your Mistral API key and click *Test connection*.
+
+## Dictation
+- Point the mouse at a text field in any program, press **Ctrl+Alt+H** and speak. Press again to stop. The text is typed into the field under the mouse. You can change this under *Dictation → Put text* to "where the text cursor already is".
+- Or enable "Hold to talk": you talk while holding the hotkey.
+- Three modes (*Dictation* tab):
+  - **After recording**: the most accurate. Everything is typed in one go when you stop.
+  - **Live per pause**: each part between pauses is typed straight away.
+  - **Live realtime** (Mistral only): the text appears while you speak.
+- **Send word** presses Enter. **Stop word** stops the recording. You can give several alternatives separated by commas, e.g. `send, verstuur, send message`.
+- Use "Difficult words" for names and jargon so they are recognised better.
+
+## Read aloud
+Select text in any program and press **Ctrl+Alt+J** (press again to stop). The voice can come from Windows (free, offline), Mistral or OpenAI.
+
+## Voice commands (macros)
+*Commands* tab: set a phrase (e.g. "open menu") and the steps that run when you say it:
+- **Keys**: `ctrl+shift+s`, or several in a row: `ctrl+a, ctrl+c`
+- **Type text**
+- **Click position**: click *Capture* and put your mouse on the spot within 3 s
+- **Click image**: take a snip of the button with Win+Shift+S and click *Paste*. The program takes a screenshot, finds the button and clicks it. *Find now* lets you test this.
+- **Wait**
+- **AI click**: describe what to click ("the Send button in VS Code"); the AI finds it on screen.
+
+## AI click and Agent (like OpenAI Skydive)
+- **Single click**: while dictating, say `click on …` / `klik op …` (e.g. "klik op de stuur knop bij VS Code"). The program takes a screenshot, finds the element, moves the mouse there and clicks, then takes a second screenshot to check that it worked (and retries once if not).
+- **Agent**: press **Ctrl+Alt+K** and speak a task, or say `hey computer …` while dictating. The AI looks at the screen, decides what to click, type or press, checks the result and repeats until the task is done (max steps configurable). Before sending, posting, buying or deleting it asks you to confirm. Press Ctrl+Alt+K again or *Stop agent* to stop it.
+- Clickable elements are read via Windows UI Automation (exact positions); a numbered-grid zoom is the fallback. Claude is the most reliable model for this; Mistral and OpenAI also work.
+- Screenshots are sent to the AI provider you chose.
+
+## History
+The *History* tab shows every screenshot taken by AI clicks, the agent and image clicks, with the AI's marker of where it clicked. Turn off *Save screenshots permanently on disk* to keep them only in memory (gone when you close the program). Saved ones live in `%APPDATA%\SpraakTool\screenshots`.
+
+## Good to know
+- Settings and API keys are stored (unencrypted) in `%APPDATA%\SpraakTool\config.json`.
+- Claude (Anthropic) has no speech API, so Mistral, OpenAI and your own OpenAI-compatible server (e.g. local Whisper) are supported.
+- If a model name doesn't work, click *Test connection / fetch models* under Settings and pick the right one.
+
+## Building
+`cargo build --release` → `target/release/spraaktool.exe`

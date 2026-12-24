@@ -1,0 +1,344 @@
+//! Instellingen: worden als JSON opgeslagen in %APPDATA%\SpraakTool\config.json
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SttProvider {
+    Mistral,
+    OpenAI,
+    /// Elke OpenAI-compatibele server (bijv. een lokale Whisper-server).
+    Custom,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// Opnemen, en pas na het stoppen in één keer transcriberen (meest nauwkeurig).
+    Batch,
+    /// Elke keer dat je even pauzeert wordt dat stuk getranscribeerd en getypt.
+    LivePause,
+    /// Echte live-transcriptie via de Mistral realtime API (websocket).
+    Realtime,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InsertMethod {
+    /// Tekst wordt als toetsaanslagen getypt.
+    Type,
+    /// Tekst wordt via het klembord geplakt (Ctrl+V); sneller bij lange teksten.
+    Paste,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InsertTarget {
+    /// In het tekstveld onder de muis: daar wordt eerst op geklikt.
+    UnderMouse,
+    /// In het venster dat als laatste actief was (waar de cursor al stond).
+    LastWindow,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TtsProvider {
+    /// Ingebouwde Windows-stemmen: gratis en offline.
+    Windows,
+    Mistral,
+    OpenAI,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VisionProvider {
+    Mistral,
+    OpenAI,
+    Claude,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(tag = "type")]
+pub enum Step {
+    /// Toetscombinatie(s), bijv. "ctrl+shift+s" of "ctrl+a, ctrl+c".
+    Keys { keys: String },
+    /// Typ een vaste tekst.
+    Type { text: String },
+    /// Klik op een vaste schermpositie (fysieke pixels).
+    Click { x: i32, y: i32, button: MouseButton, double: bool },
+    /// Maak een screenshot, zoek het voorbeeldplaatje en klik erop.
+    ClickImage {
+        path: String,
+        /// Minimale overeenkomst 0.0 - 1.0
+        threshold: f32,
+        button: MouseButton,
+        double: bool,
+        /// Blijf maximaal zo lang zoeken (ms) tot het plaatje verschijnt. 0 = één keer proberen.
+        timeout_ms: u32,
+    },
+    /// Wacht een aantal milliseconden.
+    Wait { ms: u32 },
+    /// Screenshot -> AI zoekt het beschreven element -> klik -> (optioneel) controleren.
+    AiClick { instruction: String, button: MouseButton, double: bool },
+}
+
+impl Step {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Step::Keys { .. } => "Keys",
+            Step::Type { .. } => "Type text",
+            Step::Click { .. } => "Click position",
+            Step::ClickImage { .. } => "Click image",
+            Step::Wait { .. } => "Wait",
+            Step::AiClick { .. } => "AI click",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct VoiceCommand {
+    pub enabled: bool,
+    /// Het woord / de zin die je zegt.
+    pub phrase: String,
+    pub steps: Vec<Step>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Config {
+    // --- Spraak naar tekst ---
+    pub stt_provider: SttProvider,
+    pub mistral_key: String,
+    pub openai_key: String,
+    pub custom_key: String,
+    pub custom_base_url: String,
+    pub mistral_stt_model: String,
+    pub mistral_realtime_model: String,
+    pub openai_stt_model: String,
+    pub custom_stt_model: String,
+    /// Taalcode zoals "nl" of "en". Leeg = automatisch herkennen.
+    pub language: String,
+    /// Woorden/namen die vaak verkeerd verstaan worden, gescheiden door komma's.
+    pub context_words: String,
+    pub mode: Mode,
+
+    // --- Bediening ---
+    pub hotkey_dictate: String,
+    /// true: ingedrukt houden om te praten. false: één keer drukken = start/stop.
+    pub push_to_talk: bool,
+    pub hotkey_read: String,
+    pub beeps: bool,
+    pub always_on_top: bool,
+
+    // --- Audio ---
+    pub input_device: String,
+    /// Stop vanzelf na zoveel seconden stilte (0 = uit).
+    pub auto_stop_silence_s: f32,
+    /// Live per pauze: na hoeveel ms stilte wordt een stuk verstuurd.
+    pub pause_ms: u32,
+    /// Volumedrempel (RMS) waarboven geluid als spraak telt.
+    pub vad_threshold: f32,
+
+    // --- Invoegen & commando's ---
+    pub insert_method: InsertMethod,
+    pub insert_target: InsertTarget,
+    pub trailing_space: bool,
+    /// Zeg dit woord om op Enter (of `send_keys`) te drukken.
+    pub send_word: String,
+    pub send_keys: String,
+    /// Zeg dit woord om het dicteren te stoppen.
+    pub stop_word: String,
+    pub commands: Vec<VoiceCommand>,
+
+    // --- Voorlezen ---
+    pub tts_provider: TtsProvider,
+    pub windows_voice: String,
+    pub tts_rate: f32,
+    pub mistral_tts_model: String,
+    pub mistral_voice: String,
+    pub openai_tts_model: String,
+    pub openai_voice: String,
+
+    // --- AI click (screenshot + vision model) ---
+    /// Woorden waarna je zegt waarop geklikt moet worden, bijv. "click on, klik op".
+    pub ai_click_words: String,
+    pub vision_provider: VisionProvider,
+    pub mistral_vision_model: String,
+    pub openai_vision_model: String,
+    pub claude_key: String,
+    pub claude_vision_model: String,
+    /// Na het klikken een tweede screenshot maken en laten controleren.
+    pub ai_verify: bool,
+    /// Bij een mislukte controle nog één keer proberen.
+    pub ai_retry: bool,
+
+    // --- Agent (zoals Skydive: spraaktaak -> meerdere stappen op het scherm) ---
+    /// Sneltoets: ingedrukt houden of drukken, taak inspreken, de agent voert hem uit.
+    pub hotkey_agent: String,
+    /// Woorden aan het begin van een zin die de rest als agent-taak behandelen.
+    pub agent_words: String,
+    pub agent_max_steps: u32,
+    /// Vraag toestemming voor versturen/verwijderen/kopen.
+    pub agent_confirm: bool,
+    /// Lees het resultaat hardop voor.
+    pub agent_speak: bool,
+
+    // --- Screenshot-geschiedenis ---
+    /// Screenshots permanent op schijf bewaren (anders alleen in het geheugen).
+    pub save_screenshots: bool,
+
+    /// Voor het automatisch bijwerken van oude instellingen (ontbreekt in oude bestanden -> 0).
+    #[serde(default)]
+    pub config_version: u32,
+}
+
+const CONFIG_VERSION: u32 = 2;
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            stt_provider: SttProvider::Mistral,
+            mistral_key: String::new(),
+            openai_key: String::new(),
+            custom_key: String::new(),
+            custom_base_url: "http://localhost:8000/v1".into(),
+            mistral_stt_model: "voxtral-small-transcribe-3".into(),
+            mistral_realtime_model: "voxtral-mini-transcribe-realtime-3".into(),
+            openai_stt_model: "gpt-4o-transcribe".into(),
+            custom_stt_model: "whisper-1".into(),
+            language: String::new(),
+            context_words: String::new(),
+            mode: Mode::Batch,
+            hotkey_dictate: "ctrl+alt+h".into(),
+            push_to_talk: false,
+            hotkey_read: "ctrl+alt+j".into(),
+            beeps: true,
+            always_on_top: false,
+            input_device: String::new(),
+            auto_stop_silence_s: 0.0,
+            pause_ms: 800,
+            vad_threshold: 0.012,
+            insert_method: InsertMethod::Type,
+            insert_target: InsertTarget::UnderMouse,
+            trailing_space: false,
+            send_word: "send message".into(),
+            send_keys: "enter".into(),
+            stop_word: "stop dictation".into(),
+            commands: vec![
+                VoiceCommand {
+                    enabled: true,
+                    phrase: "new line".into(),
+                    steps: vec![Step::Keys { keys: "shift+enter".into() }],
+                },
+                VoiceCommand {
+                    enabled: true,
+                    phrase: "select all".into(),
+                    steps: vec![Step::Keys { keys: "ctrl+a".into() }],
+                },
+            ],
+            tts_provider: TtsProvider::Windows,
+            windows_voice: String::new(),
+            tts_rate: 1.0,
+            mistral_tts_model: "voxtral-mini-tts-3-0".into(),
+            mistral_voice: "voice_3145".into(),
+            openai_tts_model: "gpt-4o-mini-tts".into(),
+            openai_voice: "alloy".into(),
+            ai_click_words: "click on, klik op".into(),
+            vision_provider: VisionProvider::Mistral,
+            mistral_vision_model: "mistral-medium-latest".into(),
+            openai_vision_model: "gpt-4.1".into(),
+            claude_key: String::new(),
+            claude_vision_model: "claude-sonnet-5-6".into(),
+            ai_verify: true,
+            ai_retry: true,
+            hotkey_agent: "ctrl+alt+k".into(),
+            agent_words: "hey computer, hé computer, hee computer".into(),
+            agent_max_steps: 15,
+            agent_confirm: true,
+            agent_speak: true,
+            save_screenshots: true,
+            config_version: CONFIG_VERSION,
+        }
+    }
+}
+
+pub fn app_dir() -> PathBuf {
+    let base = std::env::var("APPDATA").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."));
+    let dir = base.join("SpraakTool");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn templates_dir() -> PathBuf {
+    let dir = app_dir().join("images");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn config_path() -> PathBuf {
+    app_dir().join("config.json")
+}
+
+impl Config {
+    pub fn load() -> Self {
+        match std::fs::read_to_string(config_path()) {
+            Ok(s) => {
+                let mut c: Config = serde_json::from_str(&s).unwrap_or_default();
+                c.migrate();
+                c
+            }
+            Err(_) => Self::default(),
+        }
+    }
+
+    fn migrate(&mut self) {
+        if self.config_version < 2 {
+            // Getest: het "small"-model herkent Nederlands veel beter dan "mini".
+            if self.mistral_stt_model == "voxtral-mini-latest" {
+                self.mistral_stt_model = "voxtral-small-transcribe-3".into();
+            }
+            if self.ai_click_words.is_empty() {
+                self.ai_click_words = "click on, klik op".into();
+            }
+        }
+        self.config_version = CONFIG_VERSION;
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let s = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let tmp = config_path().with_extension("json.tmp");
+        std::fs::write(&tmp, s).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, config_path()).map_err(|e| e.to_string())
+    }
+
+    /// (api-basis-URL, sleutel, model) voor de gekozen transcriptie-aanbieder.
+    pub fn stt_endpoint(&self) -> (String, String, String) {
+        match self.stt_provider {
+            SttProvider::Mistral => (
+                "https://api.mistral.ai/v1".into(),
+                self.mistral_key.trim().into(),
+                self.mistral_stt_model.trim().into(),
+            ),
+            SttProvider::OpenAI => (
+                "https://api.openai.com/v1".into(),
+                self.openai_key.trim().into(),
+                self.openai_stt_model.trim().into(),
+            ),
+            SttProvider::Custom => (
+                self.custom_base_url.trim().trim_end_matches('/').into(),
+                self.custom_key.trim().into(),
+                self.custom_stt_model.trim().into(),
+            ),
+        }
+    }
+
+    pub fn context_list(&self) -> Vec<String> {
+        self.context_words
+            .split([',', '\n', ';'])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+}
