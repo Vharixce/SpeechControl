@@ -1,4 +1,4 @@
-//! Instellingen: worden als JSON opgeslagen in %APPDATA%\SpraakTool\config.json
+//! Instellingen: worden als JSON opgeslagen in %APPDATA%\SpeechControl\config.json
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -27,6 +27,17 @@ pub enum InsertMethod {
     Type,
     /// Tekst wordt via het klembord geplakt (Ctrl+V); sneller bij lange teksten.
     Paste,
+}
+
+/// Hoe commando's herkend worden in tekst die niet met het commando- of schrijfwoord begint.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CommandDetection {
+    /// Alleen na het commandowoord; de rest is altijd tekst.
+    Explicit,
+    /// Ook herkennen aan de ingestelde zinnen (zoals vroeger).
+    Phrases,
+    /// Zinnen herkennen en een AI laten beslissen of ze als commando of als tekst bedoeld zijn.
+    Ai,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -150,6 +161,13 @@ pub struct Config {
     pub send_keys: String,
     /// Zeg dit woord om het dicteren te stoppen.
     pub stop_word: String,
+    /// Hierna volgt altijd een commando (komma-gescheiden alternatieven).
+    pub command_words: String,
+    /// Hierna volgt altijd letterlijke tekst, tot het volgende commandowoord.
+    pub write_words: String,
+    pub command_detection: CommandDetection,
+    /// Een onbekend commando (na het commandowoord) door de agent laten uitvoeren.
+    pub unknown_command_to_agent: bool,
     pub commands: Vec<VoiceCommand>,
 
     // --- Voorlezen ---
@@ -226,6 +244,10 @@ impl Default for Config {
             send_word: "send message".into(),
             send_keys: "enter".into(),
             stop_word: "stop dictation".into(),
+            command_words: "command, commando".into(),
+            write_words: "write, schrijf".into(),
+            command_detection: CommandDetection::Phrases,
+            unknown_command_to_agent: true,
             commands: vec![
                 VoiceCommand {
                     enabled: true,
@@ -266,7 +288,14 @@ impl Default for Config {
 
 pub fn app_dir() -> PathBuf {
     let base = std::env::var("APPDATA").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."));
-    let dir = base.join("SpraakTool");
+    let dir = base.join("SpeechControl");
+    // Het programma heette eerst SpraakTool en daarna ScreenControl: neem de oude instellingen/plaatjes mee.
+    for oldname in ["ScreenControl", "SpraakTool"] {
+        let old = base.join(oldname);
+        if !dir.exists() && old.exists() {
+            let _ = std::fs::rename(&old, &dir);
+        }
+    }
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -301,6 +330,18 @@ impl Config {
             }
             if self.ai_click_words.is_empty() {
                 self.ai_click_words = "click on, klik op".into();
+            }
+        }
+        // Paden naar voorbeeldplaatjes uit de tijd dat de map nog SpraakTool/ScreenControl heette.
+        for c in &mut self.commands {
+            for st in &mut c.steps {
+                if let Step::ClickImage { path, .. } = st {
+                    for oldname in ["\\SpraakTool\\", "\\ScreenControl\\"] {
+                        if path.contains(oldname) {
+                            *path = path.replace(oldname, "\\SpeechControl\\");
+                        }
+                    }
+                }
             }
         }
         self.config_version = CONFIG_VERSION;

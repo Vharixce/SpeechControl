@@ -16,7 +16,7 @@ static LAST_CLICK: Mutex<Option<(i32, i32, isize)>> = Mutex::new(None);
 /// Zorg dat het juiste tekstveld de focus heeft.
 /// UnderMouse: klik in het veld onder de muis, maar alleen als de muis verplaatst is
 /// of een ander venster actief is (zodat doortypen op dezelfde plek de cursor niet verzet).
-/// Staat de muis boven SpraakTool zelf, dan gaat de tekst naar het laatst actieve venster.
+/// Staat de muis boven SpeechControl zelf, dan gaat de tekst naar het laatst actieve venster.
 pub fn focus_target(target: InsertTarget) -> Result<(), String> {
     win::wait_modifiers_released();
     if target == InsertTarget::UnderMouse {

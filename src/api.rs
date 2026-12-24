@@ -72,7 +72,7 @@ fn transcribe_once(cfg: &Config, wav: &[u8], with_language: bool) -> Result<Stri
         return Err("No API key entered (Settings tab)".into());
     }
     let boundary = format!(
-        "----SpraakTool{}",
+        "----SpeechControl{}",
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     );
     let mut body: Vec<u8> = Vec::with_capacity(wav.len() + 2048);
@@ -318,7 +318,7 @@ mod tests {
         cfg.stt_provider = crate::config::SttProvider::Custom;
         cfg.custom_base_url = "http://127.0.0.1:8765/v1".into();
         cfg.custom_key = "testkey".into();
-        cfg.context_words = "Voxtral, SpraakTool".into();
+        cfg.context_words = "Voxtral, SpeechControl".into();
         let wav = crate::audio::to_wav(&vec![0.1f32; 16000]);
         let text = super::transcribe(&cfg, wav).unwrap();
         println!("server zag: {text}");

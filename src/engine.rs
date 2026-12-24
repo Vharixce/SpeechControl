@@ -80,7 +80,7 @@ impl Shared {
     }
 }
 
-/// Logboek ook naar %APPDATA%\\SpraakTool\\log.txt (handig bij problemen).
+/// Logboek ook naar %APPDATA%\\SpeechControl\\log.txt (handig bij problemen).
 fn append_log_file(line: &str) {
     use std::io::Write;
     static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
@@ -475,6 +475,8 @@ fn stop_session(shared: &Shared, cfg: &Config, s: Option<Session>, out_tx: &Send
 fn output_worker(shared: Arc<Shared>, rx: Receiver<OutJob>, cmd_tx: Sender<Cmd>) {
     let mut last_session = 0u64;
     let mut need_space = false;
+    // "commando"/"schrijf" aan het eind van het vorige stuk (zelfde opname) geldt voor het volgende stuk.
+    let mut carry = commands::Carry::None;
     for job in rx {
         let cfg = shared.cfg.read().unwrap().clone();
         let text = match job.kind {
@@ -504,6 +506,7 @@ fn output_worker(shared: Arc<Shared>, rx: Receiver<OutJob>, cmd_tx: Sender<Cmd>)
         if job.session != last_session {
             last_session = job.session;
             need_space = false;
+            carry = commands::Carry::None;
         }
         {
             let mut lt = shared.last_text.lock().unwrap();
@@ -516,7 +519,32 @@ fn output_worker(shared: Arc<Shared>, rx: Receiver<OutJob>, cmd_tx: Sender<Cmd>)
         }
         shared.log(format!("Recognised: {text}"));
 
-        for piece in commands::parse(&text, &cfg) {
+        let mut judge = |seg: &str, occ: &[commands::Occurrence]| -> Option<Vec<usize>> {
+            match api::vision(&cfg, &commands::ai_prompt(seg, occ), &[]) {
+                Ok(answer) => {
+                    let r = commands::parse_ai_answer(&answer, occ.len());
+                    if let Some(chosen) = &r {
+                        for (k, o) in occ.iter().enumerate() {
+                            let as_cmd = if chosen.contains(&k) { "command" } else { "text" };
+                            shared.log(format!("AI guess: \"{}\" → {as_cmd}", &seg[o.start..o.end]));
+                        }
+                    }
+                    r
+                }
+                Err(e) => {
+                    shared.log(format!("AI guess failed ({e}), using the phrases"));
+                    None
+                }
+            }
+        };
+        let (pieces, next) = commands::parse_from(&text, &cfg, carry, &mut judge);
+        carry = next;
+        match carry {
+            commands::Carry::Command => shared.log("Waiting for the command…".into()),
+            commands::Carry::Write => shared.log("Waiting for the text to write…".into()),
+            commands::Carry::None => {}
+        }
+        for piece in pieces {
             let r = match piece {
                 Piece::Text(t) => {
                     let mut s = String::new();
@@ -543,6 +571,11 @@ fn output_worker(shared: Arc<Shared>, rx: Receiver<OutJob>, cmd_tx: Sender<Cmd>)
                     need_space = false;
                     let mut log = |m: String| shared.log(m);
                     agent::ai_click(&cfg, &instr, config::MouseButton::Left, false, &mut log)
+                }
+                Piece::Unknown(what) => {
+                    shared.log(format!("Unknown command: \"{what}\""));
+                    win::beep(300, 150);
+                    Ok(())
                 }
                 Piece::Agent(task) => {
                     need_space = false;

@@ -79,7 +79,7 @@ fn truthy(v: &Value, k: &str) -> bool {
     }
 }
 
-const ASSISTANT_NOTE: &str = "A small window titled \"SpraakTool\" is the voice assistant itself: never interact with it.";
+const ASSISTANT_NOTE: &str = "A small window titled \"SpeechControl\" is the voice assistant itself: never interact with it.";
 
 /// Coördinaten van het model (in het verkleinde beeld) naar lokale schermpixels.
 fn to_local(v: &Value, scale: f32, shot: &Shot) -> Option<(i32, i32)> {
@@ -178,7 +178,7 @@ fn confirm(question: &str) -> bool {
         IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
     };
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let (q, t) = (wide(question), wide("SpraakTool agent – confirm"));
+    let (q, t) = (wide(question), wide("SpeechControl agent – confirm"));
     let r = unsafe {
         MessageBoxW(std::ptr::null_mut(), q.as_ptr(), t.as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND)
     };

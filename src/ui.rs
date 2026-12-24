@@ -2,7 +2,7 @@
 
 use crate::api::{self, VoiceInfo};
 use crate::config::{
-    self, Config, InsertMethod, InsertTarget, Mode, MouseButton, Step, SttProvider, TtsProvider, VisionProvider,
+    self, CommandDetection, Config, InsertMethod, InsertTarget, Mode, MouseButton, Step, SttProvider, TtsProvider, VisionProvider,
     VoiceCommand,
 };
 use crate::engine::{Cmd, Shared};
@@ -289,7 +289,46 @@ impl App {
             ui.label("Stop word");
             ui.add(egui::TextEdit::singleline(&mut c.stop_word).desired_width(160.0));
             ui.end_row();
+            ui.label("Command word");
+            ui.add(egui::TextEdit::singleline(&mut c.command_words).desired_width(160.0))
+                .on_hover_text("After this word a command always follows, e.g. \"command send message\"");
+            ui.end_row();
+            ui.label("Write word");
+            ui.add(egui::TextEdit::singleline(&mut c.write_words).desired_width(160.0))
+                .on_hover_text("After this word everything is typed literally, until the command word");
+            ui.end_row();
+            ui.label("Other speech");
+            ui.vertical(|ui| {
+                ui.radio_value(
+                    &mut c.command_detection,
+                    CommandDetection::Explicit,
+                    "Always text (commands only after the command word)",
+                );
+                ui.radio_value(
+                    &mut c.command_detection,
+                    CommandDetection::Phrases,
+                    "Guess: recognise command phrases anywhere",
+                );
+                ui.radio_value(
+                    &mut c.command_detection,
+                    CommandDetection::Ai,
+                    "Guess with AI: decides if a phrase was meant as a command or as text (a bit slower)",
+                );
+            });
+            ui.end_row();
+            ui.label("");
+            ui.checkbox(&mut c.unknown_command_to_agent, "Unknown command → let the agent do it");
+            ui.end_row();
         });
+        ui.label(
+            RichText::new(
+                "Say e.g. \"commando verstuur\" to run a command, or \"schrijf verstuur het morgen\" to type the words \
+                 literally. The command / write word only counts at the start or after a punctuation mark, so \
+                 \"the command line\" stays text. Several words: separate them with commas. \
+                 Guess with AI uses the AI model from the Agent tab.",
+            )
+            .weak(),
+        );
         if let Err(e) = input::validate_combo(&c.send_keys) {
             ui.colored_label(Color32::LIGHT_RED, e);
         }
@@ -297,7 +336,7 @@ impl App {
             ui.label(
                 RichText::new(
                     "Point the mouse at a text field in any program and press the hotkey. If the mouse is over \
-                     SpraakTool itself (e.g. you clicked the big button), the text goes to the last active window.",
+                     SpeechControl itself (e.g. you clicked the big button), the text goes to the last active window.",
                 )
                 .weak(),
             );
@@ -795,7 +834,7 @@ impl App {
             RichText::new(if self.cfg.save_screenshots {
                 format!("Saved in {}", history::history_dir().display())
             } else {
-                "Off: screenshots are only kept in memory and are gone when you close SpraakTool.".to_string()
+                "Off: screenshots are only kept in memory and are gone when you close SpeechControl.".to_string()
             })
             .weak(),
         );

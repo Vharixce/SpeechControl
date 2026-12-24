@@ -29,13 +29,13 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("SpraakTool")
+            .with_title("SpeechControl")
             .with_inner_size([600.0, 720.0])
             .with_min_inner_size([440.0, 360.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "SpraakTool",
+        "SpeechControl",
         options,
         Box::new(move |cc| Ok(Box::new(ui::App::new(cc, shared, tx)))),
     )

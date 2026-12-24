@@ -32,7 +32,7 @@ fn window_pid(h: HWND) -> u32 {
 }
 
 /// Houdt in de achtergrond bij welk venster (buiten dit programma) als laatste actief was,
-/// zodat getypte tekst daar terechtkomt, ook als je op de knop in SpraakTool klikte.
+/// zodat getypte tekst daar terechtkomt, ook als je op de knop in SpeechControl klikte.
 pub fn start_focus_tracker() {
     let me = std::process::id();
     std::thread::spawn(move || {
@@ -46,7 +46,7 @@ pub fn start_focus_tracker() {
     });
 }
 
-/// Zorgt dat het doelvenster de focus heeft (als SpraakTool zelf nu voorop staat).
+/// Zorgt dat het doelvenster de focus heeft (als SpeechControl zelf nu voorop staat).
 pub fn ensure_target_focus() {
     let me = std::process::id();
     let fg = unsafe { GetForegroundWindow() };
@@ -59,7 +59,7 @@ pub fn ensure_target_focus() {
     }
 }
 
-/// Het hoofdvenster onder de muis (als het niet van SpraakTool zelf is): (x, y, venster).
+/// Het hoofdvenster onder de muis (als het niet van SpeechControl zelf is): (x, y, venster).
 pub fn window_under_cursor() -> Option<(i32, i32, isize)> {
     let (x, y) = cursor_pos();
     let h = unsafe { WindowFromPoint(POINT { x, y }) };
