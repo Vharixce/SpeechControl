@@ -16,6 +16,39 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetCursorPos, SetForegroundWindow, WindowFromPoint,
 };
 
+/// Titel van het hoofdvenster.
+pub const TITLE: &str = "SpeechControl";
+
+/// Geef het hoofdvenster het icoon uit het .exe-bestand (zie build.rs), in precies de maten die Windows vraagt.
+pub fn set_window_icon() {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SM_CXICON, SM_CXSMICON, SendMessageW,
+        WM_SETICON,
+    };
+    let title: Vec<u16> = TITLE.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        // Een map in de Verkenner kan net zo heten: alleen ons eigen venster telt
+        let mut h: HWND = std::ptr::null_mut();
+        loop {
+            h = FindWindowExW(std::ptr::null_mut(), h, std::ptr::null(), title.as_ptr());
+            if h.is_null() {
+                return;
+            }
+            if window_pid(h) == std::process::id() {
+                break;
+            }
+        }
+        for (kind, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+            let size = GetSystemMetrics(metric);
+            let icon = LoadImageW(GetModuleHandleW(std::ptr::null()), 1 as *const u16, IMAGE_ICON, size, size, LR_DEFAULTCOLOR);
+            if !icon.is_null() {
+                SendMessageW(h, WM_SETICON, kind as usize, icon as isize);
+            }
+        }
+    }
+}
+
 pub fn set_dpi_aware() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -174,6 +207,14 @@ pub fn set_cursor_pos(x: i32, y: i32) {
 pub fn beep(freq: u32, ms: u32) {
     std::thread::spawn(move || unsafe {
         Beep(freq, ms);
+    });
+}
+
+/// Oplopend tweetonig geluidje: klaar voor de volgende taak.
+pub fn chime() {
+    std::thread::spawn(|| unsafe {
+        Beep(784, 90);
+        Beep(1175, 140);
     });
 }
 

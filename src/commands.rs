@@ -5,8 +5,11 @@
 //! - Na het schrijfwoord ("write" / "schrijf") volgt altijd letterlijke tekst (tot het volgende commandowoord).
 //! - Overige tekst: afhankelijk van `CommandDetection` alleen tekst, herkennen aan de zinnen,
 //!   of herkennen en een AI laten beslissen of het als commando bedoeld was.
+//! - De stand "alles is een commando" (`CommandDetection::Commands`) staat in plan.rs.
 
 use crate::config::{CommandDetection, Config};
+use crate::direct::{self, How};
+use crate::plan;
 
 #[derive(Debug, PartialEq, Clone)]
 pub enum Piece {
@@ -15,11 +18,19 @@ pub enum Piece {
     Stop,
     Command(usize),
     /// "click on <beschrijving>": klik met behulp van AI op het beschreven element.
-    AiClick(String),
+    AiClick(String, How),
+    /// Klik waar de muis nu staat.
+    ClickHere(How),
+    /// Toetscombinatie(s), zoals "ctrl+a, backspace".
+    Keys(String),
+    /// Stappen van het muiswiel, positief = omlaag.
+    Scroll(i32),
     /// "hey computer, <taak>": de agent voert een taak in meerdere stappen uit.
     Agent(String),
     /// Na het commandowoord, maar niet herkend (en niet naar de agent gestuurd).
     Unknown(String),
+    /// Geen opdracht en geen tekst om te typen ("oh my god").
+    Ignored(String),
 }
 
 /// Wat er na het einde van een stuk tekst nog "openstaat": zei je alleen "commando" of
@@ -32,8 +43,10 @@ pub enum Carry {
     Write,
 }
 
+pub type Trigger = (Vec<String>, Kind);
+
 #[derive(Clone, Debug)]
-enum Kind {
+pub enum Kind {
     Piece(Piece),
     /// Alles na dit woord (tot het volgende commando) is de beschrijving.
     AiPrefix,
@@ -52,7 +65,7 @@ pub struct Occurrence {
 }
 
 /// Woorden (genormaliseerd) met hun byte-posities in de originele tekst.
-fn tokenize(text: &str) -> Vec<(usize, usize, String)> {
+pub fn tokenize(text: &str) -> Vec<(usize, usize, String)> {
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
     for (i, c) in text.char_indices() {
@@ -93,21 +106,21 @@ pub fn alternatives(field: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-fn clean_before(s: &str) -> String {
+pub fn clean_before(s: &str) -> String {
     s.trim_end().trim_end_matches([',', ';', ':', '-']).trim().to_string()
 }
 
-fn clean_instruction(s: &str) -> String {
+pub fn clean_instruction(s: &str) -> String {
     s.trim().trim_matches(|c: char| ".,!?;:".contains(c) || c.is_whitespace()).to_string()
 }
 
 /// Letterlijke tekst na "schrijf": alleen leestekens/spaties vooraan weghalen.
-fn clean_literal(s: &str) -> String {
+pub fn clean_literal(s: &str) -> String {
     clean_before(s.trim_start_matches(|c: char| ",;:-".contains(c) || c.is_whitespace()))
 }
 
-fn triggers(cfg: &Config) -> Vec<(Vec<String>, Kind)> {
-    let mut triggers: Vec<(Vec<String>, Kind)> = Vec::new();
+pub fn triggers(cfg: &Config) -> Vec<Trigger> {
+    let mut triggers: Vec<Trigger> = Vec::new();
     let mut add = |field: &str, k: Kind| {
         for w in alternatives(field) {
             triggers.push((w, k.clone()));
@@ -127,7 +140,7 @@ fn triggers(cfg: &Config) -> Vec<(Vec<String>, Kind)> {
     triggers
 }
 
-fn words_at(tokens: &[(usize, usize, String)], i: usize, words: &[String]) -> bool {
+pub fn words_at(tokens: &[(usize, usize, String)], i: usize, words: &[String]) -> bool {
     i + words.len() <= tokens.len() && words.iter().zip(&tokens[i..]).all(|(w, t)| *w == t.2)
 }
 
@@ -156,7 +169,7 @@ fn meaning(kind: &Kind, cfg: &Config) -> String {
 fn parse_phrases(
     text: &str,
     cfg: &Config,
-    trig: &[(Vec<String>, Kind)],
+    trig: &[Trigger],
     allow: Option<&[usize]>,
 ) -> (Vec<Piece>, Vec<Occurrence>) {
     let tokens = tokenize(text);
@@ -207,7 +220,7 @@ fn parse_phrases(
                 let stop = if j < tokens.len() { tokens[j].0 } else { text.len() };
                 let instr = clean_instruction(&text[start..stop]);
                 if !instr.is_empty() {
-                    out.push(Piece::AiClick(instr));
+                    out.push(Piece::AiClick(instr, How::Left));
                 }
                 cursor = stop;
                 i = j;
@@ -224,19 +237,18 @@ fn parse_phrases(
 /// Vrije tekst (niet na commando- of schrijfwoord), volgens de gekozen herkenning.
 /// `judge` krijgt het tekststuk en de mogelijke commando's en geeft terug welke
 /// (indexen in de lijst) echt als commando bedoeld zijn; `None` = geen oordeel (fout).
-fn parse_free(text: &str, cfg: &Config, trig: &[(Vec<String>, Kind)], judge: &mut Judge) -> Vec<Piece> {
-    match cfg.command_detection {
-        CommandDetection::Explicit => {
-            let t = text.trim();
-            if t.is_empty() { vec![] } else { vec![Piece::Text(t.to_string())] }
-        }
-        CommandDetection::Phrases => parse_phrases(text, cfg, trig, None).0,
+fn parse_free(text: &str, cfg: &Config, trig: &[Trigger], judge: &mut Judge) -> Vec<Piece> {
+    if cfg.command_detection == CommandDetection::Explicit {
+        let t = text.trim();
+        return if t.is_empty() { vec![] } else { vec![Piece::Text(t.to_string())] };
+    }
+    // "press enter" als los zinsdeel is altijd een toets, ook zonder dat het bij de eigen zinnen staat
+    let (text, keys) = plan::split_keys(text, cfg);
+    let mut out = match cfg.command_detection {
+        CommandDetection::Explicit | CommandDetection::Commands | CommandDetection::Phrases => parse_phrases(text, cfg, trig, None).0,
         CommandDetection::Ai => {
             let (pieces, occ) = parse_phrases(text, cfg, trig, None);
-            if occ.is_empty() {
-                return pieces;
-            }
-            match judge(text, &occ) {
+            match if occ.is_empty() { None } else { judge(text, &occ) } {
                 Some(chosen) => {
                     let allow: Vec<usize> = chosen.iter().filter_map(|&k| occ.get(k)).map(|o| o.start).collect();
                     parse_phrases(text, cfg, trig, Some(&allow)).0
@@ -244,18 +256,28 @@ fn parse_free(text: &str, cfg: &Config, trig: &[(Vec<String>, Kind)], judge: &mu
                 None => pieces,
             }
         }
-    }
+    };
+    out.extend(keys);
+    out
 }
 
 pub type Judge<'a> = dyn FnMut(&str, &[Occurrence]) -> Option<Vec<usize>> + 'a;
 
 /// Tekst na het commandowoord: er volgt altijd een commando.
-fn parse_command(text: &str, cfg: &Config, trig: &[(Vec<String>, Kind)], judge: &mut Judge) -> Vec<Piece> {
+fn parse_command(text: &str, cfg: &Config, trig: &[Trigger], judge: &mut Judge) -> Vec<Piece> {
     let tokens = tokenize(text);
     if tokens.is_empty() {
         return vec![];
     }
     let Some((words, kind)) = trig.iter().find(|(w, _)| words_at(&tokens, 0, w)) else {
+        // "command press enter": meteen, zonder de agent
+        let words: Vec<&str> = tokens.iter().map(|t| t.2.as_str()).collect();
+        if let Some((combo, _)) = direct::keys(&words) {
+            return vec![Piece::Keys(combo)];
+        }
+        if let Some(n) = direct::scroll(&words) {
+            return vec![Piece::Scroll(n)];
+        }
         let what = clean_instruction(text);
         return if cfg.unknown_command_to_agent { vec![Piece::Agent(what)] } else { vec![Piece::Unknown(what)] };
     };
@@ -270,7 +292,7 @@ fn parse_command(text: &str, cfg: &Config, trig: &[(Vec<String>, Kind)], judge: 
         }
         Kind::AiPrefix => {
             let instr = clean_instruction(after);
-            if instr.is_empty() { vec![] } else { vec![Piece::AiClick(instr)] }
+            if instr.is_empty() { vec![] } else { vec![Piece::AiClick(instr, How::Left)] }
         }
         Kind::AgentPrefix => {
             let task = clean_instruction(after);
@@ -407,9 +429,14 @@ pub fn parse_ai_answer(answer: &str, count: usize) -> Option<Vec<usize>> {
 mod tests {
     use super::*;
 
+    /// Deze tests gaan over de stand die commando's aan de zinnen herkent.
+    fn cfg() -> Config {
+        Config { command_detection: CommandDetection::Phrases, ..Config::default() }
+    }
+
     #[test]
     fn send_at_end() {
-        let cfg = Config::default();
+        let cfg = cfg();
         assert_eq!(
             parse("Hi there, how are you? Send message.", &cfg),
             vec![Piece::Text("Hi there, how are you?".into()), Piece::Send]
@@ -418,7 +445,7 @@ mod tests {
 
     #[test]
     fn command_in_middle() {
-        let cfg = Config::default();
+        let cfg = cfg();
         assert_eq!(
             parse("First line, new line. Second line", &cfg),
             vec![Piece::Text("First line".into()), Piece::Command(0), Piece::Text("Second line".into())]
@@ -427,14 +454,14 @@ mod tests {
 
     #[test]
     fn plain_text() {
-        let cfg = Config::default();
+        let cfg = cfg();
         assert_eq!(parse("Just text.", &cfg), vec![Piece::Text("Just text.".into())]);
         assert_eq!(parse("Stop dictation", &cfg), vec![Piece::Stop]);
     }
 
     #[test]
     fn comma_alternatives() {
-        let mut cfg = Config::default();
+        let mut cfg = cfg();
         cfg.send_word = "verstuur, vestuur , send".into();
         cfg.stop_word = "stop dicteren,stop".into();
         assert_eq!(parse("Hallo. Vestuur.", &cfg), vec![Piece::Text("Hallo.".into()), Piece::Send]);
@@ -444,7 +471,7 @@ mod tests {
 
     #[test]
     fn agent_task() {
-        let cfg = Config::default();
+        let cfg = cfg();
         assert_eq!(
             parse("Hey computer, open Spotify and send message to Bob.", &cfg),
             vec![Piece::Agent("open Spotify and send message to Bob".into())]
@@ -453,21 +480,21 @@ mod tests {
 
     #[test]
     fn ai_click() {
-        let mut cfg = Config::default();
+        let mut cfg = cfg();
         cfg.send_word = "verstuur".into();
         assert_eq!(
             parse("Klik op de stuur knop bij VS Code.", &cfg),
-            vec![Piece::AiClick("de stuur knop bij VS Code".into())]
+            vec![Piece::AiClick("de stuur knop bij VS Code".into(), How::Left)]
         );
         assert_eq!(
             parse("Hallo daar. Click on the send button, verstuur", &cfg),
-            vec![Piece::Text("Hallo daar.".into()), Piece::AiClick("the send button".into()), Piece::Send]
+            vec![Piece::Text("Hallo daar.".into()), Piece::AiClick("the send button".into(), How::Left), Piece::Send]
         );
     }
 
     #[test]
     fn write_is_literal() {
-        let mut cfg = Config::default();
+        let mut cfg = cfg();
         cfg.send_word = "verstuur".into();
         // Na "schrijf" wordt "verstuur" gewoon getypt, tot het commandowoord.
         assert_eq!(
@@ -481,14 +508,14 @@ mod tests {
 
     #[test]
     fn command_word() {
-        let mut cfg = Config::default();
+        let mut cfg = cfg();
         cfg.command_detection = CommandDetection::Explicit;
         // Zonder commandowoord: alles tekst
         assert_eq!(parse("Thanks. Send message.", &cfg), vec![Piece::Text("Thanks. Send message.".into())]);
         assert_eq!(parse("Thanks. Command send message.", &cfg), vec![Piece::Text("Thanks.".into()), Piece::Send]);
         assert_eq!(
             parse("Commando, klik op de stuur knop", &cfg),
-            vec![Piece::AiClick("de stuur knop".into())]
+            vec![Piece::AiClick("de stuur knop".into(), How::Left)]
         );
         // Onbekend commando -> agent (of Unknown)
         assert_eq!(parse("Command open Spotify.", &cfg), vec![Piece::Agent("open Spotify".into())]);
@@ -500,7 +527,7 @@ mod tests {
 
     #[test]
     fn carry_over_pause() {
-        let cfg = Config::default();
+        let cfg = cfg();
         let mut no = |_: &str, _: &[Occurrence]| None;
         let (p, c) = parse_from("Hallo. Commando.", &cfg, Carry::None, &mut no);
         assert_eq!((p, c), (vec![Piece::Text("Hallo.".into())], Carry::Command));
@@ -514,7 +541,7 @@ mod tests {
 
     #[test]
     fn ai_decides() {
-        let mut cfg = Config::default();
+        let mut cfg = cfg();
         cfg.command_detection = CommandDetection::Ai;
         let text = "I will send message to Bob. Thanks. Send message.";
         let mut seen = 0;

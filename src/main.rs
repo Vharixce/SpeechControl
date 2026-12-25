@@ -7,13 +7,17 @@ mod audio;
 mod commands;
 mod config;
 mod detect;
+mod direct;
 mod engine;
 mod history;
 mod input;
 mod ocr;
 mod overlay;
+mod panel;
+mod plan;
 mod realtime;
 mod speech;
+mod talk;
 mod uia;
 mod ui;
 mod vision;
@@ -30,10 +34,13 @@ fn main() -> eframe::Result {
     let shared = Arc::new(engine::Shared::default());
     *shared.cfg.write().unwrap() = config::Config::load();
     let tx = engine::start(shared.clone());
+    panel::start(shared.clone());
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("SpeechControl")
+            .with_title(win::TITLE)
+            // Leeg = niet het standaardplaatje van egui; ui.rs zet het icoon uit het .exe-bestand
+            .with_icon(eframe::egui::IconData::default())
             .with_inner_size([600.0, 720.0])
             .with_min_inner_size([440.0, 360.0]),
         ..Default::default()

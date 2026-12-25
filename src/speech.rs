@@ -1,24 +1,67 @@
 //! Voorlezen (tekst naar spraak): Windows-stemmen, Mistral of OpenAI.
+//!
+//! Twee soorten: `Speak` (tekst voorlezen op verzoek, onderbreekt alles) en `Say` (de AI praat
+//! tijdens het werken). `Say` gaat in een korte wachtrij: van gedachten blijft alleen de nieuwste
+//! staan, zodat de stem nooit achterloopt op wat er op het scherm gebeurt.
 
 use crate::config::{Config, TtsProvider};
 use crate::engine::Shared;
 use crate::{api, win};
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// Gedachte tijdens het werken: mag vervallen als er iets nieuwers is.
+    Thought,
+    /// Vraag, probleem of resultaat: wordt altijd uitgesproken.
+    Important,
+}
 
 pub enum SpeechCmd {
     Speak(String),
+    /// De AI zegt iets. `done` wordt gesloten zodra het uitgesproken (of vervallen) is.
+    Say { text: String, kind: Kind, done: Option<Sender<()>> },
     Stop,
 }
 
+/// Een gedachte die zo lang moest wachten is niet meer actueel.
+const THOUGHT_MAX_AGE: Duration = Duration::from_secs(8);
+/// Zo lang wacht de AI hooguit tot jij uitgepraat bent.
+const POLITE_MAX: Duration = Duration::from_secs(10);
+
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+struct Item {
+    text: String,
+    kind: Kind,
+    /// Alleen om gesloten te worden als het item klaar is.
+    done: Option<Sender<()>>,
+    /// Audio die al opgehaald wordt (Mistral/OpenAI).
+    wav: Option<Receiver<Result<Vec<u8>, String>>>,
+    at: Instant,
+}
+
+/// Wat er nu klinkt.
+enum Now {
+    Idle,
+    Windows { _done: Option<Sender<()>> },
+    Api { finished: Receiver<Result<(), String>>, text: String, done: Option<Sender<()>> },
+}
 
 pub fn start(shared: Arc<Shared>) -> Sender<SpeechCmd> {
     let (tx, rx) = unbounded();
     std::thread::spawn(move || speech_thread(shared, rx));
     tx
+}
+
+/// Zet een nieuw item in de wachtrij en laat vervallen wat daardoor niet meer actueel is.
+fn enqueue(queue: &mut VecDeque<Item>, item: Item) {
+    queue.retain(|q| q.kind != Kind::Thought);
+    queue.push_back(item);
 }
 
 fn speech_thread(shared: Arc<Shared>, rx: Receiver<SpeechCmd>) {
@@ -35,23 +78,21 @@ fn speech_thread(shared: Arc<Shared>, rx: Receiver<SpeechCmd>) {
             *shared.windows_voices.lock().unwrap() = names;
         }
     }
+    let mut queue: VecDeque<Item> = VecDeque::new();
+    let mut now = Now::Idle;
     let mut win_speaking = false;
     loop {
-        match rx.recv_timeout(Duration::from_millis(150)) {
+        let idle = queue.is_empty() && matches!(now, Now::Idle) && !win_speaking;
+        match rx.recv_timeout(Duration::from_millis(if idle { 150 } else { 30 })) {
             Ok(SpeechCmd::Stop) => {
-                GENERATION.fetch_add(1, Ordering::SeqCst);
-                win::stop_sound();
-                if let Some(t) = tts.as_mut() {
-                    let _ = t.stop();
-                }
-                shared.api_speaking.store(false, Ordering::SeqCst);
+                silence(&shared, tts.as_mut());
+                queue.clear();
+                now = Now::Idle;
             }
             Ok(SpeechCmd::Speak(text)) => {
-                let gen_now = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-                win::stop_sound();
-                if let Some(t) = tts.as_mut() {
-                    let _ = t.stop();
-                }
+                let gen_now = silence(&shared, tts.as_mut());
+                queue.clear();
+                now = Now::Idle;
                 let cfg = shared.cfg.read().unwrap().clone();
                 match cfg.tts_provider {
                     TtsProvider::Windows => match tts.as_mut() {
@@ -63,21 +104,148 @@ fn speech_thread(shared: Arc<Shared>, rx: Receiver<SpeechCmd>) {
                         None => shared.log("Windows speech is not available on this PC".into()),
                     },
                     _ => {
+                        shared.api_speaking.store(true, Ordering::SeqCst);
                         let sh = shared.clone();
                         std::thread::spawn(move || speak_api(sh, cfg, text, gen_now));
                     }
                 }
             }
+            Ok(SpeechCmd::Say { text, kind, done }) => {
+                let cfg = shared.cfg.read().unwrap().clone();
+                // Alvast ophalen, dan is er zo min mogelijk stilte als het aan de beurt is
+                let wav = (cfg.tts_provider != TtsProvider::Windows).then(|| {
+                    let (tx, rx) = bounded(1);
+                    let t = text.clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(fetch(&cfg, &t));
+                    });
+                    rx
+                });
+                enqueue(&mut queue, Item { text, kind, done, wav, at: Instant::now() });
+            }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             Err(_) => return,
         }
-        let now = tts.as_ref().and_then(|t| t.is_speaking().ok()).unwrap_or(false);
-        if now != win_speaking {
-            win_speaking = now;
-            shared.win_speaking.store(now, Ordering::SeqCst);
+
+        // Windows-stem bezig?
+        let speaking = tts.as_ref().and_then(|t| t.is_speaking().ok()).unwrap_or(false);
+        if speaking != win_speaking {
+            win_speaking = speaking;
+            shared.win_speaking.store(speaking, Ordering::SeqCst);
+            shared.set_voice(speaking);
             shared.repaint();
         }
+
+        // Is het huidige item klaar?
+        let mut retry = None;
+        match &mut now {
+            Now::Idle => {}
+            Now::Windows { .. } => {
+                if !speaking {
+                    now = Now::Idle;
+                }
+            }
+            Now::Api { finished, text, done } => match finished.try_recv() {
+                Ok(Ok(())) => now = Now::Idle,
+                Ok(Err(e)) => {
+                    retry = Some((e, std::mem::take(text), done.take()));
+                    now = Now::Idle;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+                Err(_) => now = Now::Idle,
+            },
+        }
+        if let Some((e, text, done)) = retry {
+            // De online stem deed het niet: zeg het dan met de Windows-stem
+            shared.log(format!("Voice failed ({e}), using the Windows voice"));
+            let cfg = shared.cfg.read().unwrap().clone();
+            if let Some(t) = tts.as_mut() {
+                if speak_windows(t, &cfg, &text).is_ok() {
+                    now = Now::Windows { _done: done };
+                }
+            }
+        }
+
+        // Volgende item starten
+        if !matches!(now, Now::Idle) || speaking || shared.api_speaking.load(Ordering::SeqCst) {
+            continue;
+        }
+        while queue.front().is_some_and(|i| i.kind == Kind::Thought && i.at.elapsed() > THOUGHT_MAX_AGE) {
+            queue.pop_front();
+        }
+        let Some(front) = queue.front() else { continue };
+        // Netjes wachten tot jij uitgepraat bent
+        if shared.user_is_talking() && front.at.elapsed() < POLITE_MAX {
+            continue;
+        }
+        let Some(item) = queue.pop_front() else { continue };
+        match item.wav {
+            Some(wav) => {
+                let (tx, finished) = bounded(1);
+                let (sh, generation) = (shared.clone(), GENERATION.load(Ordering::SeqCst));
+                std::thread::spawn(move || {
+                    let r = match wav.recv_timeout(Duration::from_secs(12)) {
+                        Ok(Ok(wav)) => {
+                            play(&sh, &wav, generation);
+                            Ok(())
+                        }
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err("no answer in time".to_string()),
+                    };
+                    let _ = tx.send(r);
+                });
+                now = Now::Api { finished, text: item.text, done: item.done };
+            }
+            None => {
+                let cfg = shared.cfg.read().unwrap().clone();
+                if let Some(t) = tts.as_mut() {
+                    match speak_windows(t, &cfg, &item.text) {
+                        Ok(()) => now = Now::Windows { _done: item.done },
+                        Err(e) => shared.log(format!("Voice failed: {e}")),
+                    }
+                }
+            }
+        }
     }
+}
+
+/// Stop alles wat nu klinkt; geeft de nieuwe generatie terug.
+fn silence(shared: &Shared, tts: Option<&mut tts::Tts>) -> u64 {
+    let g = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    win::stop_sound();
+    if let Some(t) = tts {
+        let _ = t.stop();
+    }
+    shared.api_speaking.store(false, Ordering::SeqCst);
+    shared.set_voice(false);
+    g
+}
+
+/// Speel een stuk af en houd bij dat de stem klinkt (dan luistert de microfoon niet mee).
+fn play(shared: &Shared, wav: &[u8], generation: u64) {
+    if GENERATION.load(Ordering::SeqCst) != generation {
+        return;
+    }
+    // Tests: alles echt, maar zonder geluid
+    #[cfg(test)]
+    let wav = &{
+        let mut w = wav.to_vec();
+        w.iter_mut().skip(44).for_each(|b| *b = 0);
+        w
+    }[..];
+    shared.set_voice(true);
+    win::play_wav_sync(wav);
+    if GENERATION.load(Ordering::SeqCst) == generation {
+        shared.set_voice(false);
+    }
+}
+
+fn fetch(cfg: &Config, text: &str) -> Result<Vec<u8>, String> {
+    let r = match cfg.tts_provider {
+        TtsProvider::Mistral => api::mistral_speech(cfg, text.trim()),
+        _ => api::openai_speech(cfg, text.trim()),
+    };
+    r.map(win::fix_wav_header)
 }
 
 fn speak_windows(t: &mut tts::Tts, cfg: &Config, text: &str) -> Result<(), String> {
@@ -151,13 +319,9 @@ fn speak_api(shared: Arc<Shared>, cfg: Config, text: String, generation: u64) {
             if GENERATION.load(Ordering::SeqCst) != generation {
                 return;
             }
-            let r = match cfg.tts_provider {
-                TtsProvider::Mistral => api::mistral_speech(&cfg, p.trim()),
-                _ => api::openai_speech(&cfg, p.trim()),
-            };
-            match r {
+            match fetch(&cfg, &p) {
                 Ok(wav) => {
-                    if tx.send(win::fix_wav_header(wav)).is_err() {
+                    if tx.send(wav).is_err() {
                         return;
                     }
                 }
@@ -168,16 +332,40 @@ fn speak_api(shared: Arc<Shared>, cfg: Config, text: String, generation: u64) {
             }
         }
     });
-    shared.api_speaking.store(true, Ordering::SeqCst);
     shared.repaint();
     for wav in rx {
         if GENERATION.load(Ordering::SeqCst) != generation {
             break;
         }
-        win::play_wav_sync(&wav);
+        play(&shared, &wav, generation);
     }
     if GENERATION.load(Ordering::SeqCst) == generation {
         shared.api_speaking.store(false, Ordering::SeqCst);
         shared.repaint();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(text: &str, kind: Kind) -> Item {
+        Item { text: text.into(), kind, done: None, wav: None, at: Instant::now() }
+    }
+
+    #[test]
+    fn only_newest_thought_waits() {
+        let mut q = VecDeque::new();
+        for (t, k) in [
+            ("oude gedachte", Kind::Thought),
+            ("nieuwe gedachte", Kind::Thought),
+            ("niet gevonden", Kind::Important),
+            ("vraag", Kind::Important),
+            ("laatste gedachte", Kind::Thought),
+        ] {
+            enqueue(&mut q, item(t, k));
+        }
+        let left: Vec<_> = q.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(left, ["niet gevonden", "vraag", "laatste gedachte"]);
     }
 }

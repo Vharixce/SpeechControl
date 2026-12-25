@@ -121,6 +121,60 @@ fn transcribe_once(cfg: &Config, wav: &[u8], with_language: bool) -> Result<Stri
 /// Stel een vraag over één of meer afbeeldingen (JPEG) aan het ingestelde vision-model.
 /// Geeft het tekstantwoord terug.
 pub fn vision(cfg: &Config, prompt: &str, images: &[Vec<u8>]) -> Result<String, String> {
+    vision_with(cfg, None, prompt, images)
+}
+
+/// Eerste poging mag zo lang duren; daarna één nieuwe poging (Mistral laat drukke verzoeken soms
+/// minutenlang wachten in plaats van een fout te geven).
+const FIRST_TRY: Duration = Duration::from_secs(20);
+const SECOND_TRY: Duration = Duration::from_secs(45);
+
+/// Aantal verzoeken dat opnieuw geprobeerd is (voor het logboek).
+pub static RETRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// POST met een maximale wachttijd per poging; bij een time-out, 429 of 5xx nog één keer.
+fn post_retry(build: &dyn Fn() -> ureq::RequestBuilder<ureq::typestate::WithBody>, body: &Value) -> Result<Value, String> {
+    let mut last = String::new();
+    for (i, limit) in [FIRST_TRY, SECOND_TRY].into_iter().enumerate() {
+        if i > 0 {
+            RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let r = build().config().timeout_global(Some(limit)).build().send_json(body);
+        match r {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                if (status == 429 || status >= 500) && i == 0 {
+                    let wait = resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.trim().parse::<f64>().ok())
+                        .unwrap_or(1.0)
+                        .clamp(0.2, 5.0);
+                    last = check(resp).err().unwrap_or_default();
+                    std::thread::sleep(Duration::from_secs_f64(wait));
+                    continue;
+                }
+                return read_json(check(resp)?);
+            }
+            Err(ureq::Error::Timeout(_)) => {
+                last = format!("no answer within {} s", limit.as_secs());
+            }
+            Err(e) => return Err(format!("Connection failed: {e}")),
+        }
+    }
+    Err(format!("The AI did not answer in time ({last})"))
+}
+
+/// Modellen waarvan gebleken is dat ze `reasoning_effort` willen in plaats van `temperature`.
+static REASONING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn is_reasoning_model(model: &str) -> bool {
+    model.starts_with("mistral-5") || model.starts_with("magistral") || REASONING.lock().unwrap().iter().any(|m| m == model)
+}
+
+/// Zoals `vision`, maar met een ander Mistral-model (bijv. het snelle model voor controles).
+pub fn vision_with(cfg: &Config, mistral_model: Option<&str>, prompt: &str, images: &[Vec<u8>]) -> Result<String, String> {
     let b64 = base64::engine::general_purpose::STANDARD;
     let text_of = |v: &Value| -> String {
         match v {
@@ -133,7 +187,7 @@ pub fn vision(cfg: &Config, prompt: &str, images: &[Vec<u8>]) -> Result<String, 
         VisionProvider::Mistral | VisionProvider::OpenAI => {
             let mistral = cfg.vision_provider == VisionProvider::Mistral;
             let (url, key, model) = if mistral {
-                ("https://api.mistral.ai/v1/chat/completions", cfg.mistral_key.trim(), cfg.mistral_vision_model.trim())
+                ("https://api.mistral.ai/v1/chat/completions", cfg.mistral_key.trim(), mistral_model.unwrap_or(cfg.mistral_vision_model.trim()))
             } else {
                 ("https://api.openai.com/v1/chat/completions", cfg.openai_key.trim(), cfg.openai_vision_model.trim())
             };
@@ -154,15 +208,26 @@ pub fn vision(cfg: &Config, prompt: &str, images: &[Vec<u8>]) -> Result<String, 
                 "messages": [{ "role": "user", "content": content }],
                 "response_format": { "type": "json_object" },
             });
-            if mistral {
+            // Redeneermodellen (Mistral 5, Magistral) weigeren `temperature`; die krijgen kort nadenken.
+            let reasoning = mistral && is_reasoning_model(model);
+            if mistral && !reasoning {
                 body["temperature"] = json!(0.0);
             }
-            let resp = agent()
-                .post(url)
-                .header("Authorization", format!("Bearer {key}"))
-                .send_json(&body)
-                .map_err(|e| format!("Connection failed: {e}"))?;
-            let v = read_json(check(resp)?)?;
+            if reasoning {
+                body["reasoning_effort"] = json!("low");
+            }
+            let auth = format!("Bearer {key}");
+            let mut r = post_retry(&|| agent().post(url).header("Authorization", &auth), &body);
+            if mistral && !reasoning && r.as_ref().is_err_and(|e| e.contains("reasoning_effort")) {
+                // Onbekend redeneermodel: onthouden en opnieuw zonder temperature.
+                REASONING.lock().unwrap().push(model.to_string());
+                if let Some(o) = body.as_object_mut() {
+                    o.remove("temperature");
+                    o.insert("reasoning_effort".into(), json!("low"));
+                }
+                r = post_retry(&|| agent().post(url).header("Authorization", &auth), &body);
+            }
+            let v = r?;
             Ok(text_of(v.pointer("/choices/0/message/content").unwrap_or(&Value::Null)))
         }
         VisionProvider::Claude => {
@@ -182,13 +247,15 @@ pub fn vision(cfg: &Config, prompt: &str, images: &[Vec<u8>]) -> Result<String, 
                 "max_tokens": 600,
                 "messages": [{ "role": "user", "content": content }],
             });
-            let resp = agent()
-                .post("https://api.anthropic.com/v1/messages")
-                .header("x-api-key", key)
-                .header("anthropic-version", "2023-06-01")
-                .send_json(&body)
-                .map_err(|e| format!("Connection failed: {e}"))?;
-            let v = read_json(check(resp)?)?;
+            let v = post_retry(
+                &|| {
+                    agent()
+                        .post("https://api.anthropic.com/v1/messages")
+                        .header("x-api-key", key)
+                        .header("anthropic-version", "2023-06-01")
+                },
+                &body,
+            )?;
             Ok(text_of(v.get("content").unwrap_or(&Value::Null)))
         }
     }

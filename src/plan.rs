@@ -1,0 +1,873 @@
+//! "Alles is een commando" (`CommandDetection::Commands`): er wordt alleen getypt wat na een
+//! schrijfwoord komt ("write", "schrijf", of zo'n woord in een andere taal).
+//!
+//! 1. Simpele opdrachten (toetsen, scrollen, klikken, eigen macro's) worden zonder AI herkend, zie direct.rs.
+//! 2. Al het andere gaat als hele zin naar de AI, die er een lijst stappen van maakt.
+//! 3. Is iets geen opdracht ("oh my god"), dan gebeurt er niets; het wordt zeker niet getypt.
+
+use crate::commands::{Carry, Kind, Piece, Trigger, alternatives, clean_before, clean_instruction, clean_literal, tokenize, triggers, words_at};
+use crate::config::Config;
+use crate::direct::{self, How};
+use crate::{input, talk};
+use serde_json::Value;
+
+/// Schrijfwoorden die altijd werken, naast die uit de instellingen.
+const WRITE: &str = "write, type, schrijf, typ, schreib, schreibe, tippe, ecris, ecrivez, escribe, escriba, scrivi, escreve, escreva, digite, \
+                     napisz, skriv, skriva, yaz, напиши, 書いて, 写";
+
+/// Woorden aan het begin van een zinsdeel die niets veranderen aan de opdracht. Langste eerst.
+const FILLER: &[&[&str]] = &[
+    &["i", "want", "you", "to"], &["i", "want", "to"], &["ik", "wil", "dat", "je"], &["i", "would", "like", "you", "to"],
+    &["can", "you"], &["could", "you"], &["will", "you"], &["kun", "je"], &["kan", "je"], &["wil", "je"], &["you", "can"],
+    &["okay"], &["oke"], &["ok"], &["oh"], &["uh"], &["um"], &["uhm"], &["eh"], &["hmm"], &["ah"], &["yes"], &["yeah"], &["ja"], &["no"], &["nee"],
+    &["so"], &["dus"], &["now"], &["nu"], &["please"], &["alsjeblieft"], &["just"], &["first"], &["eerst"], &["alright"], &["good"], &["goed"],
+];
+/// Hierna begint duidelijk een nieuwe opdracht.
+const THEN: &[&str] = &["then", "afterwards", "puis", "luego", "poi", "dan", "daarna", "vervolgens", "dann"];
+/// Deze staan ook midden in een opdracht: "en druk dan op enter". Dan begint er niets nieuws.
+const INSIDE: &[&str] = &["dan", "daarna", "vervolgens", "dann"];
+const AND: &[&str] = &["and", "en", "und", "et", "y", "e"];
+
+type Tok = (usize, usize, String);
+
+/// Hoe duidelijk er vóór een woord een nieuw zinsdeel begint.
+#[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
+enum Edge {
+    None,
+    /// "and" / "en"
+    And,
+    /// , ; :
+    Comma,
+    /// Begin, einde van een zin, of "then" / "dan".
+    Strong,
+}
+
+/// Stelt de AI een vraag; `None` als dat mislukt.
+pub type Ask<'a> = dyn FnMut(&str) -> Option<String> + 'a;
+
+struct Ctx<'a> {
+    text: &'a str,
+    tok: Vec<Tok>,
+    trig: Vec<Trigger>,
+    write: Vec<Vec<String>>,
+}
+
+impl<'a> Ctx<'a> {
+    fn new(text: &'a str, cfg: &'a Config) -> Self {
+        let mut write = alternatives(&cfg.write_words);
+        write.extend(alternatives(WRITE));
+        Self { text, tok: tokenize(text), trig: triggers(cfg), write }
+    }
+
+    fn words(&self, a: usize, b: usize) -> Vec<&str> {
+        self.tok[a..b].iter().map(|t| t.2.as_str()).collect()
+    }
+
+    fn is(&self, i: usize, list: &[&str]) -> bool {
+        self.tok.get(i).is_some_and(|t| list.contains(&t.2.as_str()))
+    }
+
+    fn joins(&self, i: usize) -> bool {
+        self.is(i, AND) || (self.is(i, THEN) && (!self.is(i, INSIDE) || self.punct(i) != Edge::None || self.is(i - 1, AND)))
+    }
+
+    /// Leestekens vlak voor woord `i`.
+    fn punct(&self, i: usize) -> Edge {
+        if i == 0 {
+            return Edge::Strong;
+        }
+        let gap = &self.text[self.tok[i - 1].1..self.tok[i].0];
+        if gap.contains(['.', '!', '?', '\n', '…', '。']) {
+            Edge::Strong
+        } else if gap.contains([',', ';', ':']) || gap.contains(" - ") || gap.contains(" – ") {
+            Edge::Comma
+        } else {
+            Edge::None
+        }
+    }
+
+    /// Als `punct`, maar kijkt ook door "and then" heen.
+    fn edge(&self, i: usize) -> Edge {
+        let mut e = self.punct(i);
+        let mut k = i;
+        while k > 0 && self.joins(k - 1) {
+            let word = if self.is(k - 1, THEN) { Edge::Strong } else { Edge::And };
+            k -= 1;
+            for x in [word, self.punct(k)] {
+                if x > e {
+                    e = x;
+                }
+            }
+        }
+        e
+    }
+
+    /// Slaat "okay", "I want you to", "please" en dergelijke over vanaf woord `i`.
+    fn skip_filler(&self, mut i: usize) -> usize {
+        loop {
+            let hit = FILLER.iter().filter(|f| i + f.len() <= self.tok.len()).find(|f| f.iter().zip(&self.tok[i..]).all(|(w, t)| *w == t.2));
+            match hit {
+                Some(f) => i += f.len(),
+                None if self.joins(i) => i += 1,
+                None => return i,
+            }
+        }
+    }
+
+    fn write_at(&self, i: usize) -> Option<usize> {
+        self.write.iter().filter(|w| words_at(&self.tok, i, w)).map(|w| w.len()).max()
+    }
+
+    /// Einde van het zinsdeel dat bij woord `i` begint.
+    fn clause_end(&self, i: usize) -> usize {
+        let mut e = i + 1;
+        while e < self.tok.len() && self.punct(e) == Edge::None && !self.joins(e) {
+            e += 1;
+        }
+        e
+    }
+
+    /// Zinsdeel vanaf woord `i` als directe opdracht: (stappen, volgende woord).
+    /// `lit`: we zitten in getypte tekst, dan moet het duidelijker zijn dat er weer een opdracht begint.
+    fn clause(&self, i: usize, lit: bool) -> Option<(Piece, usize)> {
+        let edge = self.edge(i);
+        let ends = |e: usize| e == self.tok.len() || self.punct(e) != Edge::None || self.joins(e);
+        // Eigen woorden en macro's: alleen als ze het hele zinsdeel zijn
+        if !lit || edge >= Edge::Comma {
+            for (w, k) in &self.trig {
+                if let Kind::Piece(p) = k {
+                    if words_at(&self.tok, i, w) && ends(i + w.len()) {
+                        return Some((p.clone(), i + w.len()));
+                    }
+                }
+            }
+        }
+        let end = self.clause_end(i);
+        let words = self.words(i, end);
+        if let Some((combo, verb)) = direct::keys(&words) {
+            if verb || edge >= Edge::Comma {
+                return Some((Piece::Keys(combo), end));
+            }
+        }
+        if lit && edge < Edge::Strong {
+            return None;
+        }
+        if let Some(n) = direct::scroll(&words) {
+            return Some((Piece::Scroll(n), end));
+        }
+        let custom = self.trig.iter().find(|(w, k)| matches!(k, Kind::AiPrefix) && words_at(&self.tok, i, w));
+        let (how, n) = direct::click(&words).or_else(|| custom.map(|(w, _)| (How::Left, w.len())))?;
+        if i + n >= end {
+            let on = self.is(end - 1, &["on", "op"]);
+            return (!on).then_some((Piece::ClickHere(how), end));
+        }
+        let target = clean_instruction(&self.text[self.tok[i + n].0..self.tok[end - 1].1]);
+        Some((Piece::AiClick(target, how), end))
+    }
+
+    /// Alles vanaf woord `i` als directe opdrachten, eventueel met een schrijfwoord erin.
+    /// `None` zodra er iets tussen staat dat niet meteen duidelijk is.
+    fn sequence(&self, mut i: usize, lit: bool) -> Option<(Vec<Piece>, Carry)> {
+        let mut out = Vec::new();
+        loop {
+            i = self.skip_filler(i);
+            if i >= self.tok.len() {
+                return Some((out, Carry::None));
+            }
+            if let Some(mut n) = self.write_at(i) {
+                // "en schrijf dan hallo": "dan" hoort niet bij de tekst
+                if i > 0 && self.is(i + n, INSIDE) && i + n + 1 < self.tok.len() {
+                    n += 1;
+                }
+                let (p, c) = self.literal(i + n);
+                out.extend(p);
+                return Some((out, c));
+            }
+            let (p, next) = self.clause(i, lit)?;
+            out.push(p);
+            i = next;
+        }
+    }
+
+    /// Letterlijke tekst vanaf woord `i`. Een opdracht aan het eind ("..., and then press enter") hoort er niet bij.
+    fn literal(&self, i: usize) -> (Vec<Piece>, Carry) {
+        let n = self.tok.len();
+        if i >= n {
+            return (vec![], Carry::Write);
+        }
+        let mut stop = n;
+        let mut after = (vec![], Carry::None);
+        for j in i + 1..n {
+            if self.edge(j) == Edge::None || self.joins(j) || self.skip_filler(j) != j || self.write_at(j).is_some() {
+                continue;
+            }
+            if let Some(r) = self.sequence(j, true) {
+                stop = j;
+                while self.joins(stop - 1) && stop - 1 > i {
+                    stop -= 1;
+                }
+                after = r;
+                break;
+            }
+        }
+        let start = i + direct::counted_words(&self.words(i, stop));
+        // Leestekens voor het eerste woord horen erbij als ze iets betekenen, zoals een aanhalingsteken of haakje
+        let from = if start == i { self.tok[i - 1].1 } else { self.tok[start].0 };
+        let raw = &self.text[from..if stop < n { self.tok[stop].0 } else { self.text.len() }];
+        let mut out = vec![Piece::Text(without_period(clean_literal(raw)))];
+        out.extend(after.0);
+        (out, after.1)
+    }
+}
+
+/// Ontleed een stuk herkende tekst. `writing`: tekst die net (hooguit een paar tellen geleden) gedicteerd is.
+pub fn parse(text: &str, cfg: &Config, carry: Carry, writing: Option<&str>, ask: &mut Ask) -> (Vec<Piece>, Carry) {
+    // Opsplitsen bij het commandowoord; dat telt alleen aan het begin of na een leesteken
+    let whole = Ctx::new(text, cfg);
+    let cmd = alternatives(&cfg.command_words);
+    let mut segs: Vec<(Carry, usize, usize)> = Vec::new();
+    let (mut kind, mut start, mut i) = (carry, 0, 0);
+    while i < whole.tok.len() {
+        let edge = whole.punct(i) != Edge::None || (segs.is_empty() && start == 0 && whole.skip_filler(0) == i);
+        let n = cmd.iter().filter(|w| edge && words_at(&whole.tok, i, w)).map(|w| w.len()).max();
+        match n {
+            Some(n) => {
+                segs.push((kind, start, whole.tok[i].0));
+                (kind, start) = (Carry::Command, whole.tok[i + n - 1].1);
+                i += n;
+            }
+            None => i += 1,
+        }
+    }
+    segs.push((kind, start, text.len()));
+
+    let mut out = Vec::new();
+    let mut next = Carry::None;
+    for (k, s, e) in segs {
+        let part = text[s..e].trim_start_matches(|c: char| " ,;:-–.!?".contains(c)).trim_end();
+        if tokenize(part).is_empty() {
+            next = k;
+            continue;
+        }
+        let (p, c) = if k == Carry::Write { write_all(part, cfg) } else { segment(part, cfg, k == Carry::Command, writing, ask) };
+        out.extend(p);
+        next = c;
+    }
+    (out, next)
+}
+
+/// De spraakherkenning zet overal een punt achter. Bij een paar losse woorden (een zoekterm, een naam) heb je die
+/// niet gezegd en zit hij in de weg: "typ Kladblok" in het startmenu.
+fn without_period(t: String) -> String {
+    let short = t.split_whitespace().count() <= 3 && t.matches(['.', '!', '?']).count() == 1;
+    match t.strip_suffix('.') {
+        Some(s) if short => s.to_string(),
+        _ => t,
+    }
+}
+
+/// Het schrijfwoord kwam al vóór de pauze: dit stuk is de tekst.
+fn write_all(part: &str, cfg: &Config) -> (Vec<Piece>, Carry) {
+    let text = format!("write {part}");
+    Ctx::new(&text, cfg).literal(1)
+}
+
+/// `forced`: er stond een commandowoord voor, dus het is zeker een opdracht.
+fn segment(part: &str, cfg: &Config, forced: bool, writing: Option<&str>, ask: &mut Ask) -> (Vec<Piece>, Carry) {
+    let c = Ctx::new(part, cfg);
+    if talk::is_stop(part) || talk::is_status_question(part) {
+        return (vec![Piece::Agent(part.into())], Carry::None);
+    }
+    // "hey computer, ...": altijd voor de agent, tenzij het iets simpels is
+    let i = c.skip_filler(0);
+    if let Some((w, _)) = c.trig.iter().find(|(w, k)| matches!(k, Kind::AgentPrefix) && words_at(&c.tok, i, w)) {
+        let from = i + w.len();
+        if from >= c.tok.len() {
+            return (vec![], Carry::Command);
+        }
+        let rest = clean_instruction(&part[c.tok[from].0..]);
+        return match c.sequence(from, false) {
+            Some((p, carry)) if !talk::is_stop(&rest) && !p.is_empty() => (p, carry),
+            _ => (vec![Piece::Agent(rest)], Carry::None),
+        };
+    }
+    if let Some((p, carry)) = c.sequence(0, false) {
+        if p.is_empty() && carry == Carry::None {
+            return (vec![Piece::Ignored(part.into())], carry);
+        }
+        return (p, carry);
+    }
+    // "..., and then press enter" en "stop dictating" aan het eind hangen nooit van de AI af
+    let (head, tail) = split_tail(part, cfg, true);
+    let what = clean_instruction(part);
+    let agent = |t: String| if cfg.unknown_command_to_agent { Piece::Agent(t) } else { Piece::Unknown(t) };
+    let plan = ask(&prompt(head, cfg, forced, writing)).and_then(|a| read_plan(&a, head, cfg, writing.is_some()));
+    let pieces = match plan {
+        None => [vec![Piece::Unknown(what)], tail.into_iter().filter(|p| *p == Piece::Stop).collect()].concat(),
+        Some(p) if p.is_empty() && tail.is_empty() => vec![if forced { agent(what) } else { Piece::Ignored(part.into()) }],
+        Some(mut p) => {
+            p.extend(tail);
+            match p.iter().position(|x| matches!(x, Piece::Agent(t) if !talk::is_stop(t))) {
+                // Een taak die niet als laatste komt, of de enige is: de agent krijgt de hele zin
+                Some(_) if p.ends_with(&[Piece::Stop]) => p = vec![agent(clean_instruction(head)), Piece::Stop],
+                Some(k) if k + 1 < p.len() || p.len() == 1 => p = vec![agent(what)],
+                Some(k) if !cfg.unknown_command_to_agent => p[k] = Piece::Unknown(what),
+                _ => {}
+            }
+            p
+        }
+    };
+    (pieces, Carry::None)
+}
+
+/// Voor de andere standen: "press enter" (met werkwoord, als los zinsdeel) is altijd een opdracht.
+/// Geeft de tekst ervoor en de opdrachten erna.
+pub fn split_keys<'t>(text: &'t str, cfg: &Config) -> (&'t str, Vec<Piece>) {
+    split_tail(text, cfg, false)
+}
+
+/// `own`: ook het verstuur- en stopwoord, als dat een los zinsdeel is.
+fn split_tail<'t>(text: &'t str, cfg: &Config, own: bool) -> (&'t str, Vec<Piece>) {
+    let c = Ctx::new(text, cfg);
+    let n = c.tok.len();
+    for j in 0..n {
+        // In de standen waarin gewone spraak tekst is, moet er een leesteken of "then" voor staan
+        let least = if own { Edge::And } else { Edge::Comma };
+        if c.edge(j) < least || c.joins(j) || (j > 0 && c.skip_filler(j) != j) {
+            continue;
+        }
+        let mut out = Vec::new();
+        let mut i = j;
+        loop {
+            i = c.skip_filler(i);
+            if i >= n {
+                break;
+            }
+            let end = c.clause_end(i);
+            let word = c.trig.iter().find(|(w, k)| {
+                own && w.len() == end - i && words_at(&c.tok, i, w) && matches!(k, Kind::Piece(Piece::Send | Piece::Stop))
+            });
+            match (direct::keys(&c.words(i, end)), word) {
+                (_, Some((_, Kind::Piece(p)))) if i == 0 || c.edge(i) >= Edge::Comma => out.push(p.clone()),
+                (Some((combo, true)), _) => out.push(Piece::Keys(combo)),
+                _ => {
+                    out.clear();
+                    break;
+                }
+            }
+            i = end;
+        }
+        if !out.is_empty() {
+            let mut stop = j;
+            while stop > 0 && c.joins(stop - 1) {
+                stop -= 1;
+            }
+            return (text[..c.tok[stop].0].trim_end().trim_end_matches([',', ';', ':', '-']).trim_end(), out);
+        }
+    }
+    (text, vec![])
+}
+
+// ---------------------------------------------------------------- de AI-vraag
+
+pub fn prompt(text: &str, cfg: &Config, forced: bool, writing: Option<&str>) -> String {
+    let own: Vec<String> = cfg
+        .commands
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.enabled && !c.phrase.trim().is_empty())
+        .map(|(i, c)| format!("{}: \"{}\"", i + 1, c.phrase))
+        .collect();
+    let own = if own.is_empty() {
+        String::new()
+    } else {
+        format!("- {{\"do\":\"own\",\"n\":1}}: one of the user's own commands. They are {}.\n", own.join(", "))
+    };
+    let context = match writing {
+        Some(w) => format!(
+            "\nVery important: two seconds ago the speaker was still dictating this text: \"{w}\", and this is what came next. So these words are \
+             either the rest of that text or a new command. Is it a command, give its steps. Is it only an outburst about the computer (\"oh my \
+             god\", \"it works\"), answer {{\"steps\":[]}}. Anything else that could be in the same text, also a statement or a question, IS the \
+             rest of the text: then answer with one step {{\"do\":\"write\",\"after\":\"(continued)\",\"text\":\"...\"}} that holds all the new \
+             words. Rule 3 below does not count for that.\n"
+        ),
+        None => String::new(),
+    };
+    let sure = if forced { "\nThe speaker explicitly said \"command\" first, so this IS a command: give at least one step.\n" } else { "" };
+    format!(
+        "Someone controls their Windows computer by voice, in any language. Turn what they said into steps for the computer. \
+         Speech recognition can mishear words.\n\nThey said: \"{text}\"\n{context}{sure}\n\
+         Rules:\n\
+         1. Assume it is a COMMAND. Naming a key, or saying press / hit / druk, is always the key itself and never text.\n\
+         2. Text is typed ONLY after a write word: write, type, schrijf, typ, or that word in another language. Then copy the words after it \
+         exactly as they were said, until the speaker goes back to a command (\"write see you soon and then press enter\" types \
+         \"see you soon\"). Without a write word there is never a write step, whatever they said.\n\
+         3. The microphone also picks up things that are not for the computer: exclamations, laughter, single unclear words, remarks about how it \
+         is going, telling what happened or what someone or something did (\"it opened a new tab\", \"hij heeft geklikt\"), explanations of what \
+         a command is, names or words that say no action, stories, and talking to other people. For those answer {{\"steps\":[]}}. A sentence that \
+         asks for something this computer can do (open, close, search, go to, remove, select, scroll, play, send, turn on) is a command.\n\n\
+         Possible steps:\n\
+         - {{\"do\":\"keys\",\"keys\":\"ctrl+a, backspace\"}}: press keys, several separated by commas. Names: ctrl shift alt win enter tab escape \
+         space backspace delete up down left right home end pageup pagedown f1-f24 volumeup volumedown mute playpause next prev, letters, digits. \
+         Use this for everything a common shortcut does in the window that is open now: select all, remove or clear the text (ctrl+a, backspace), \
+         remove the last word (ctrl+backspace), copy, paste, undo, new tab, close tab, go back (alt+left), refresh, zoom in (ctrl+plus), zoom out (ctrl+minus), volume. Not for \
+         sending something to someone, deleting files, closing programs or shutting down: those are a task.\n\
+         - {{\"do\":\"scroll\",\"dir\":\"up|down\",\"amount\":\"little|normal|all\"}}\n\
+         - {{\"do\":\"click\",\"target\":\"what to click, in the speaker's words\",\"button\":\"left|right|double\"}}: click something on the screen\n\
+         - {{\"do\":\"click_here\",\"button\":\"left|right|double\"}}: click where the mouse already is\n\
+         - {{\"do\":\"write\",\"after\":\"the write word they said\",\"text\":\"the exact words to type\"}}\n\
+         - {{\"do\":\"send\"}}: they say to send what is already typed, nothing more\n\
+         {own}\
+         - {{\"do\":\"cancel\"}}: the computer must stop what it is doing\n\
+         - {{\"do\":\"task\",\"task\":\"the full request\"}}: anything else, for an assistant that can see the screen: opening or closing programs, \
+         searching the web, sending someone a message, changing settings, everything that needs several clicks. If any part needs this, \
+         give ONE task step for the whole request.\n\n\
+         Keep the order in which they were said. Answer with JSON only: {{\"steps\":[...]}}"
+    )
+}
+
+/// Waar staat `part` woord voor woord in `said`? Geeft de byte-posities (begin, eind) van de laatste plek.
+fn find_words(part: &str, said: &str) -> Option<(usize, usize)> {
+    let (p, s) = (tokenize(part), tokenize(said));
+    if p.is_empty() {
+        return None;
+    }
+    let hit = s.windows(p.len()).rev().find(|w| w.iter().zip(&p).all(|(a, b)| a.2 == b.2));
+    hit.map(|w| (w[0].0, w[w.len() - 1].1))
+        // Talen zonder spaties (Chinees, Japans): als stukje van de zin
+        .or_else(|| part.chars().any(|c| c >= '\u{2E80}').then(|| said.rfind(part).map(|i| (i, i + part.len()))).flatten())
+}
+
+/// De afspraak met de gebruiker: typen kan alleen na een schrijfwoord, en alleen wat er echt gezegd is.
+fn may_type(after: &str, text: &str, said: &str, writing: bool) -> bool {
+    let Some((start, _)) = find_words(text, said) else { return false };
+    if writing && after.contains("continued") {
+        return true;
+    }
+    // Een schrijfwoord is kort en komt voor de tekst
+    tokenize(after).len() <= 2 && find_words(after, &said[..start]).is_some()
+}
+
+/// Antwoord van de AI naar stappen. `None` als het onbruikbaar is.
+pub fn read_plan(answer: &str, said: &str, cfg: &Config, writing: bool) -> Option<Vec<Piece>> {
+    let v: Value = serde_json::from_str(answer.get(answer.find('{')?..=answer.rfind('}')?)?).ok()?;
+    let how = |s: &Value| match s.get("button").and_then(|b| b.as_str()) {
+        Some("right") => How::Right,
+        Some("double") => How::Double,
+        _ => How::Left,
+    };
+    let mut out = Vec::new();
+    for s in v.get("steps")?.as_array()? {
+        let get = |k: &str| s.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        out.push(match get("do").as_str() {
+            "keys" => {
+                let k = get("keys").to_lowercase().replace(' ', "").replace(',', ", ");
+                if k.is_empty() || input::validate_combo(&k).is_err() {
+                    // Wel een opdracht, maar geen toets die wij kennen: laat de agent het doen
+                    return Some(vec![Piece::Agent(said.into())]);
+                }
+                Piece::Keys(k)
+            }
+            "scroll" => {
+                let n = match get("amount").as_str() {
+                    "little" => 2,
+                    "all" => 100,
+                    _ => 5,
+                };
+                Piece::Scroll(if get("dir") == "up" { -n } else { n })
+            }
+            "click" if !get("target").is_empty() => Piece::AiClick(clean_instruction(&get("target")), how(s)),
+            "click" | "click_here" => Piece::ClickHere(how(s)),
+            "write" => {
+                let (after, text) = (get("after"), get("text"));
+                if !may_type(&after, &text, said, writing) {
+                    continue;
+                }
+                Piece::Text(if writing { clean_before(&text) } else { without_period(clean_before(&text)) })
+            }
+            "send" => Piece::Send,
+            "own" => {
+                let i = s.get("n").and_then(|n| n.as_u64()).and_then(|n| (n as usize).checked_sub(1))?;
+                cfg.commands.get(i).filter(|c| c.enabled)?;
+                Piece::Command(i)
+            }
+            "cancel" => Piece::Agent("stop".into()),
+            "task" => Piece::Agent(clean_instruction(&get("task"))),
+            _ => return None,
+        });
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> Config {
+        let mut c = Config::default();
+        c.send_word = "send, verstuur".into();
+        c.stop_word = "stop dictating".into();
+        c.commands[1].phrase = "select everything".into();
+        c
+    }
+
+    /// Zonder AI: een vraag aan de AI is hier een fout.
+    fn local(text: &str) -> Vec<Piece> {
+        parse(text, &cfg(), Carry::None, None, &mut |_| panic!("asked the AI about {text:?}")).0
+    }
+
+    /// Wat er zonder AI niet opgelost kan worden.
+    fn needs_ai(text: &str) -> bool {
+        let mut asked = false;
+        parse(text, &cfg(), Carry::None, None, &mut |_| {
+            asked = true;
+            None
+        });
+        asked
+    }
+
+    fn t(s: &str) -> Piece {
+        Piece::Text(s.into())
+    }
+    fn k(s: &str) -> Piece {
+        Piece::Keys(s.into())
+    }
+    fn c(s: &str) -> Piece {
+        Piece::AiClick(s.into(), How::Left)
+    }
+
+    #[test]
+    fn keys_are_always_commands() {
+        for s in ["Press Enter.", "press enter", "Enter.", "Okay, press the enter key.", "Druk op Enter.", "Command, press Enter", "Hey computer, press enter."] {
+            assert_eq!(local(s), vec![k("enter")], "{s}");
+        }
+        assert_eq!(local("Okay, select everything, backspace."), vec![Piece::Command(1), k("backspace")]);
+        assert_eq!(local("Command-scroll up."), vec![Piece::Scroll(-5)]);
+        assert_eq!(local("No, scroll up all the way."), vec![Piece::Scroll(-100)]);
+    }
+
+    #[test]
+    fn write_is_typed() {
+        assert_eq!(local("Write feet pictures."), vec![t("feet pictures")]);
+        assert_eq!(local("Write I will be there soon."), vec![t("I will be there soon.")]);
+        assert_eq!(local("Schrijf: ik verstuur het morgen."), vec![t("ik verstuur het morgen.")]);
+        assert_eq!(local("Schreibe Hallo Welt"), vec![t("Hallo Welt")]);
+        // Direct na het schrijfwoord is ook "press enter" tekst
+        assert_eq!(local("Write press enter"), vec![t("press enter")]);
+        assert_eq!(local("Write: you have to press enter to continue."), vec![t("you have to press enter to continue.")]);
+        assert_eq!(local("Write just the two words of feed pics."), vec![t("feed pics")]);
+        assert_eq!(local("Write \"hello\""), vec![t("\"hello\"")]);
+    }
+
+    #[test]
+    fn write_then_command() {
+        assert_eq!(
+            local("Select everything, press backspace, and then write feet pics, and then press enter."),
+            vec![Piece::Command(1), k("backspace"), t("feet pics"), k("enter")]
+        );
+        assert_eq!(
+            local("Select everything and press backspace. Then write: feet pics."),
+            vec![Piece::Command(1), k("backspace"), t("feet pics")]
+        );
+        assert_eq!(
+            local("Okay, type just the two words feet pictures and then press the enter key."),
+            vec![t("feet pictures"), k("enter")]
+        );
+        assert_eq!(local("Write feed pigs and press enter."), vec![t("feed pigs"), k("enter")]);
+        assert_eq!(local("Write hello, press tab, write world"), vec![t("hello"), k("tab"), t("world")]);
+        assert_eq!(local("Klik op Start en typ Notepad."), vec![c("Start"), t("Notepad")]);
+        assert_eq!(local("Schrijf Hallo Wereld en druk dan op Enter."), vec![t("Hallo Wereld"), k("enter")]);
+        assert_eq!(local("Druk op tab en schrijf dan hallo daar."), vec![k("tab"), t("hallo daar")]);
+        assert_eq!(local("Write I was taller then he was"), vec![t("I was taller then he was")]);
+        assert_eq!(local("Schrijf het is groter dan enter"), vec![t("het is groter dan enter")]);
+        assert_eq!(local("Write: See you tomorrow! Send."), vec![t("See you tomorrow!"), Piece::Send]);
+        assert_eq!(local("Schrijf: ik kom later. Commando verstuur."), vec![t("ik kom later"), Piece::Send]);
+        assert_eq!(local("Write hello. Stop dictating."), vec![t("hello"), Piece::Stop]);
+        // Een klik in getypte tekst alleen na een nieuwe zin of "then"
+        assert_eq!(local("Write go to the site, and click on the link"), vec![t("go to the site, and click on the link")]);
+        assert_eq!(local("Write hello there and then click on send"), vec![t("hello there"), c("send")]);
+    }
+
+    #[test]
+    fn clicks() {
+        assert_eq!(local("Klik op Crazy Clips."), vec![c("Crazy Clips")]);
+        assert_eq!(local("Click on the Firefox icon on the bottom."), vec![c("the Firefox icon on the bottom")]);
+        assert_eq!(local("Klik met rechtermuis op MQIZZZ."), vec![Piece::AiClick("MQIZZZ".into(), How::Right)]);
+        assert_eq!(local("Dubbelklik."), vec![Piece::ClickHere(How::Double)]);
+        // "and" kan bij de naam horen: dat mag de AI uitzoeken
+        assert!(needs_ai("Click on Friends and Chat."));
+        assert!(needs_ai("Okay, click on afbeeldingen, which means pictures."));
+    }
+
+    #[test]
+    fn never_types_without_write_word() {
+        assert!(matches!(local("Okay.")[..], [Piece::Ignored(_)]));
+        for s in ["Oh my God.", "Open Discord.", "Feed pigs.", "Remove all the text.", "Remove all the text. Write feet pictures."] {
+            assert!(needs_ai(s), "{s}");
+        }
+        // Verzint de AI tekst, of een schrijfwoord dat er niet was, dan wordt er niets getypt
+        let mut ai = |_: &str| Some(r#"{"steps":[{"do":"write","after":"write","text":"Feed pigs"}]}"#.to_string());
+        assert_eq!(parse("Feed pigs.", &cfg(), Carry::None, None, &mut ai).0, vec![Piece::Ignored("Feed pigs.".into())]);
+        // Mislukt de AI, dan ook niet
+        assert_eq!(parse("Open Discord.", &cfg(), Carry::None, None, &mut |_| None).0, vec![Piece::Unknown("Open Discord".into())]);
+    }
+
+    #[test]
+    fn plans_from_the_ai() {
+        let run = |said: &str, answer: &str, writing: Option<&str>| parse(said, &cfg(), Carry::None, writing, &mut |_| Some(answer.into())).0;
+        assert_eq!(
+            run(
+                "Remove all the text. Write feet pictures.",
+                r#"{"steps":[{"do":"keys","keys":"Ctrl+A, Backspace"},{"do":"write","after":"Write","text":"feet pictures"}]}"#,
+                None
+            ),
+            vec![k("ctrl+a, backspace"), t("feet pictures")]
+        );
+        // Een taak met nog iets erna: de agent doet het geheel
+        assert_eq!(
+            run("Open Spotify and pause it", r#"{"steps":[{"do":"task","task":"open Spotify"},{"do":"keys","keys":"playpause"}]}"#, None),
+            vec![Piece::Agent("Open Spotify and pause it".into())]
+        );
+        // "press enter" en "stop dictating" aan het eind komen nooit van de AI
+        let none = r#"{"steps":[]}"#;
+        assert_eq!(run("Oh my god. Press enter.", none, None), vec![k("enter")]);
+        assert_eq!(run("Wait, I don't want that. Stop dictating. Stop dictating.", none, None), vec![Piece::Stop, Piece::Stop]);
+        let open = r#"{"steps":[{"do":"task","task":"open Discord"}]}"#;
+        assert_eq!(run("Open Discord. Stop dictating.", open, None), vec![Piece::Agent("Open Discord".into()), Piece::Stop]);
+        assert_eq!(run("Open Discord and press enter.", open, None), vec![Piece::Agent("Open Discord and press enter".into())]);
+        // Een toets die niet bestaat: de agent mag het proberen
+        assert_eq!(run("Do the thing", r#"{"steps":[{"do":"keys","keys":"banana"}]}"#, None), vec![Piece::Agent("Do the thing".into())]);
+        assert_eq!(run("Do the thing", "sorry", None), vec![Piece::Unknown("Do the thing".into())]);
+        // Een heel stuk zin is geen schrijfwoord (dit deed mistral-small echt)
+        let odd = r#"{"steps":[{"do":"write","after":"toegevoegd, dat ook. Dat was","text":"pretty cool."}]}"#;
+        let said = "En hij heeft een nieuw tab toegevoegd, dat ook. Dat was pretty cool.";
+        assert_eq!(run(said, odd, None), vec![Piece::Ignored(said.into())]);
+        assert_eq!(run("写你好", r#"{"steps":[{"do":"write","after":"写","text":"你好"}]}"#, None), vec![t("你好")]);
+        // Doorpraten na "write"
+        let more = r#"{"steps":[{"do":"write","after":"(continued)","text":"I will be late today."}]}"#;
+        assert_eq!(run("I will be late today.", more, Some("Hi Bob.")), vec![t("I will be late today.")]);
+        assert_eq!(run("I will be late today.", more, None), vec![Piece::Ignored("I will be late today.".into())]);
+    }
+
+    #[test]
+    fn stop_and_agent() {
+        assert_eq!(local("Stop."), vec![Piece::Agent("Stop.".into())]);
+        assert_eq!(local("Ben je klaar?"), vec![Piece::Agent("Ben je klaar?".into())]);
+        assert_eq!(local("Hey computer, open Spotify and play jazz."), vec![Piece::Agent("open Spotify and play jazz".into())]);
+        assert_eq!(local("Oké, stop dictating."), vec![Piece::Stop]);
+    }
+
+    #[test]
+    fn words_split_by_a_pause() {
+        let mut no = |_: &str| -> Option<String> { panic!("asked the AI") };
+        let (p, carry) = parse("Okay, write", &cfg(), Carry::None, None, &mut no);
+        assert_eq!((p, carry), (vec![], Carry::Write));
+        assert_eq!(parse("feet pictures, press enter", &cfg(), carry, None, &mut no).0, vec![t("feet pictures"), k("enter")]);
+        let (p, carry) = parse("Commando.", &cfg(), Carry::None, None, &mut no);
+        assert_eq!((p, carry), (vec![], Carry::Command));
+    }
+
+    #[test]
+    fn keys_in_other_modes() {
+        let c = cfg();
+        assert_eq!(split_keys("Press enter.", &c), ("", vec![k("enter")]));
+        assert_eq!(split_keys("See you tomorrow. Press enter.", &c), ("See you tomorrow.", vec![k("enter")]));
+        assert_eq!(split_keys("You have to press enter to continue.", &c).1, vec![]);
+        assert_eq!(split_keys("Enter.", &c).1, vec![]);
+        assert_eq!(split_keys("You copy it and press enter.", &c).1, vec![]);
+    }
+
+    /// Van stem tot opdracht: een Mistral-stem spreekt de zin in, die wordt herkend en ontleed. Doet niets op het scherm.
+    #[test]
+    #[ignore]
+    fn spoken_commands() {
+        let cfg = Config::load();
+        let cases = [
+            "Press Enter.", "Druk op enter.", "Enter.", "Backspace.", "Press control A.", "Scroll naar beneden.", "Scroll up.",
+            "Write see you tomorrow, and then press enter.", "Schrijf hallo wereld, en druk dan op enter.", "Schrijf ik ben er morgen niet.",
+            "Klik op Start en typ Kladblok.", "Select everything and press backspace.", "Open Discord.", "Klik met rechtermuisknop op het bestand.",
+        ];
+        std::thread::scope(|s| {
+            let hs: Vec<_> = cases
+                .iter()
+                .map(|say| {
+                    let cfg = &cfg;
+                    s.spawn(move || {
+                        let wav = crate::api::mistral_speech(cfg, say).map(crate::win::fix_wav_header).unwrap();
+                        let heard = crate::api::transcribe(cfg, wav).unwrap();
+                        let mut ai = "";
+                        let (p, _) = parse(&heard, cfg, Carry::None, None, &mut |q| {
+                            ai = " (AI)";
+                            crate::api::vision_with(cfg, Some(&cfg.mistral_command_model), q, &[]).ok()
+                        });
+                        format!("{say:?} heard as {heard:?} -> {p:?}{ai}")
+                    })
+                })
+                .collect();
+            for h in hs {
+                println!("  {}", h.join().unwrap());
+            }
+        });
+    }
+
+    /// Echte zinnen uit het logboek van 24 en 25 december, met wat er had moeten gebeuren. Doet niets op het scherm.
+    /// `SPRAAK_MODEL=mistral-5-nano` kiest een ander model.
+    #[test]
+    #[ignore]
+    fn bench_intent() {
+        let mut cfg = Config::load();
+        cfg.vision_provider = crate::config::VisionProvider::Mistral;
+        let model = std::env::var("SPRAAK_MODEL").unwrap_or(cfg.mistral_command_model.clone());
+        // Verwacht: 0 niets, a taak, c klik, k+toetsen, s scroll, t+tekst, | tussen stappen, / tussen alternatieven
+        let log_cases: &[(&str, &str)] = &[
+            ("Open Discord.", "a"),
+            ("Open Steam.", "a"),
+            ("Click on Friends and Chat.", "c"),
+            ("Op Steam, klik op Friends and Chat.", "c/a"),
+            ("Okay, click on afbeeldingen, which means pictures.", "c"),
+            ("Selecteer alles.", "kctrl+a/m"),
+            ("Remove all the text.", "kctrl+a, backspace/kctrl+a, delete/m|kbackspace"),
+            ("No, this is a command. Remove all the text.", "kctrl+a, backspace/kctrl+a, delete/m|kbackspace"),
+            ("Remove all the text. Write feet pictures.", "kctrl+a, backspace|tfeet pictures/m|kbackspace|tfeet pictures"),
+            ("Feed pigs. Okay, remove the text here and type feed pigs and press enter.", "kctrl+a, backspace|tfeed pigs|kenter/m|kbackspace|tfeed pigs|kenter"),
+            ("Remove everything, select everything, press backspace, and then write feet pics, and then press enter.",
+                "kctrl+a, backspace|tfeet pics|kenter/m|kbackspace|tfeet pics|kenter/kctrl+a, backspace, ctrl+a, backspace|tfeet pics|kenter/kctrl+a, backspace|m|kbackspace|tfeet pics|kenter"),
+            ("And remove it by pressing backspace. And then write feedpix. And then this is a command again. Press enter.", "kbackspace|tfeedpix|kenter"),
+            ("Okay, you know how I differentiate between commands and what you have to write literally? So this is a command. I want you to select everything and remove it by pressing backspace and then write. So not a command. So then you write feet pictures and then it's a command again. I want you to press the enter key.",
+                "kctrl+a, backspace|tfeet pictures|kenter/m|kbackspace|tfeet pictures|kenter/kctrl+a|kbackspace|tfeet pictures|kenter"),
+            ("Google search feet pictures.", "a"),
+            ("Ga terug naar Steam, klik op de persoon, zet een OP in de friendslist en open de chat.", "a"),
+            ("Stuur dat smikkelpret een bericht.", "a"),
+            ("Shut down the PC.", "a"),
+            ("Zie je de tekst MQEZZZ? Ik wil dat je daar met rechtermuisknop op klikt.", "c/a"),
+            ("Maak het geluid wat zachter.", "kvolumedown/kvolumedown, volumedown/kvolumedown, volumedown, volumedown"),
+            ("Ga terug naar de vorige pagina.", "kalt+left"),
+            ("Open a new tab and write feet pics and press enter.", "kctrl+t|tfeet pics|kenter"),
+            ("Skroll opp, skroll opp.", "s/s|s"),
+            ("Ouvre un nouvel onglet et écris bonjour tout le monde.", "kctrl+t|tbonjour tout le monde"),
+            ("Lösche den ganzen Text.", "kctrl+a, backspace/kctrl+a, delete/m|kbackspace"),
+            ("Oh my God.", "0"),
+            ("Ha ha ha!", "0"),
+            ("Okay, this is a command.", "0"),
+            ("What is it even doing right now?", "0/a"),
+            ("Okay, as you can see, it doesn't really work that well, but I'm still working on it.", "0"),
+            ("Dus hij doet alles letterlijk. Hij schrijft alles op. Are you seeing it?", "0"),
+            ("Ja, ik heb mijn eigen programmaatje gemaakt om...", "0"),
+            ("Met speech je computer te kunnen besturen. Maar het is...", "0"),
+            ("En hij heeft een nieuw tab toegevoegd, dat ook. Dat was pretty cool.", "0"),
+            ("Oh, wacht even, bij mij staat het verkeerde scherm.", "0"),
+            ("Hallo? Heeft hij zijn bril in?", "0"),
+            ("Yeah. Oh, let's go. That took me like five minutes to.", "0"),
+            ("Oh shit, he did it.", "0"),
+            ("Okay. I mean, this doesn't really seem to work.", "0"),
+            ("Pig Pictures.", "0"),
+            ("Your mouse is very close to it right now.", "0"),
+        ];
+        // Nieuwe zinnen, bedacht nadat de vraag aan de AI vaststond (SPRAAK_SET=new).
+        // "~" ervoor: je was net "Hi Bob, thanks for the photos." aan het dicteren.
+        let new_cases: &[(&str, &str)] = &[
+            ("Sluit dit tabblad.", "kctrl+w/kctrl+f4"),
+            ("Zoek op YouTube naar lofi muziek.", "a"),
+            ("Volgende nummer.", "knext"),
+            ("Pauzeer de muziek.", "kplaypause"),
+            ("Kopieer dit.", "kctrl+c"),
+            ("Plak het hier.", "kctrl+v"),
+            ("Undo that.", "kctrl+z"),
+            ("Maak alles leeg.", "kctrl+a, backspace/kctrl+a, delete/m|kbackspace"),
+            ("Zoom een beetje in.", "kctrl+plus/kctrl+="),
+            ("Can you make the sound louder?", "kvolumeup/kvolumeup, volumeup/kvolumeup, volumeup, volumeup"),
+            ("Refresh the page.", "kf5/kctrl+r"),
+            ("Verwijder het laatste woord.", "kctrl+backspace"),
+            ("Verwijder het bestand rapport.docx.", "a"),
+            ("Verstuur het maar.", "?Send/kenter"),
+            ("Open the settings and turn on dark mode.", "a"),
+            ("Ga naar nu.nl.", "a"),
+            ("Klik op de rode knop en dan op opslaan.", "c|c/a"),
+            ("Dubbelklik op de map Foto's.", "c"),
+            ("Start een nieuwe regel en schrijf met vriendelijke groet.", "kshift+enter|tmet vriendelijke groet/kenter|tmet vriendelijke groet/m|tmet vriendelijke groet"),
+            ("Selecteer de hele tekst en vervang het door, schrijf, ik ben er morgen niet.", "kctrl+a|tik ben er morgen niet/kctrl+a, backspace|tik ben er morgen niet/m|tik ben er morgen niet/m|kbackspace|tik ben er morgen niet"),
+            ("Abre una pestaña nueva y escribe recetas de pasta.", "kctrl+t|trecetas de pasta"),
+            ("Otwórz nową kartę i napisz pogoda jutro.", "kctrl+t|tpogoda jutro"),
+            ("Press the send button.", "c/?Send"),
+            ("Druk op annuleren.", "c/a"),
+            ("Mam, ik kom zo naar beneden!", "0"),
+            ("Haha, dat is echt grappig man.", "0"),
+            ("Wat eten we vanavond?", "0"),
+            ("I think that worked, nice.", "0"),
+            ("Yesterday I wrote a long email to my boss.", "0"),
+            ("Ik schrijf je morgen wel even.", "0"),
+            ("He pressed the wrong button again.", "0"),
+            ("Hmm, even denken hoor.", "0"),
+            ("~They look really great on the wall.", "tthey look really great on the wall"),
+            ("~See you next week!", "tsee you next week!"),
+            ("~Open Discord.", "a"),
+            ("~Remove the last word.", "kctrl+backspace"),
+            ("~Oh my God, it works.", "0"),
+            // Na de eerste ronde bijgemaakt
+            ("~The kids want to come over on Saturday.", "tthe kids want to come over on saturday"),
+            ("~Is it okay if we come a bit later?", "tis it okay if we come a bit later?"),
+            ("~Ook de groeten van Lisa.", "took de groeten van lisa"),
+            ("~and also for the nice evening.", "tand also for the nice evening"),
+            ("~Maak dit dikgedrukt.", "kctrl+b/kctrl+a, ctrl+b/a"),
+            ("~Ga terug naar Discord.", "a/kalt+tab"),
+            ("~What the fuck.", "0"),
+            ("~Nee, dat bedoel ik niet.", "0/tnee, dat bedoel ik niet/a"),
+        ];
+        let cases = if std::env::var("SPRAAK_SET").is_ok_and(|s| s == "new") { new_cases } else { log_cases };
+        let show = |p: &[Piece]| -> String {
+            let one = |x: &Piece| match x {
+                Piece::Text(t) => format!("t{}", t.trim_end_matches('.').to_lowercase()),
+                Piece::Keys(k) => format!("k{k}"),
+                Piece::Scroll(_) => "s".into(),
+                Piece::AiClick(..) => "c".into(),
+                Piece::Agent(_) => "a".into(),
+                Piece::Command(i) if cfg.commands[*i].phrase == "backspace" => "kbackspace".into(),
+                Piece::Command(_) => "m".into(),
+                Piece::Ignored(_) => "0".into(),
+                x => format!("?{x:?}"),
+            };
+            p.iter().map(one).collect::<Vec<_>>().join("|")
+        };
+        let run = |said: &str| {
+            let start = std::time::Instant::now();
+            let mut raw = String::new();
+            let (said, writing) = match said.strip_prefix('~') {
+                Some(s) => (s, Some("Hi Bob, thanks for the photos.")),
+                None => (said, None),
+            };
+            let (p, _) = parse(said, &cfg, Carry::None, writing, &mut |q| {
+                let a = crate::api::vision_with(&cfg, Some(&model), q, &[]);
+                raw = format!("{a:?}");
+                a.ok()
+            });
+            (p, raw, start.elapsed().as_secs_f32())
+        };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while let Some((said, want)) = cases.get(next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) {
+                        let (p, raw, secs) = run(said);
+                        // Elke stap apart of samengevoegd ("ctrl+a|backspace" of "ctrl+a, backspace") is hetzelfde
+                        let same = |a: &str| a.replace("|k", ", ").replace('k', "") == show(&p).replace("|k", ", ").replace('k', "");
+                        let ok = want.split('/').any(same);
+                        results.lock().unwrap().push((ok, secs, raw.is_empty()));
+                        println!("{} {secs:.1}s {said:?}\n      -> {} {}", if ok { "ok " } else { "BAD" }, show(&p), if ok { "" } else { &raw });
+                    }
+                });
+            }
+        });
+        let r = results.into_inner().unwrap();
+        let mut times: Vec<f32> = r.iter().filter(|x| !x.2).map(|x| x.1).collect();
+        times.sort_by(f32::total_cmp);
+        println!(
+            "== {model}: {}/{} right, {} without AI; AI time median {:.1}s, slowest {:.1}s",
+            r.iter().filter(|x| x.0).count(),
+            r.len(),
+            r.iter().filter(|x| x.2).count(),
+            times[times.len() / 2],
+            times[times.len() - 1]
+        );
+    }
+}

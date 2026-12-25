@@ -73,7 +73,39 @@ pub fn start(title: &str, detail: &str, save: bool) -> u64 {
     id
 }
 
+/// Verkleinen, JPEG maken en wegschrijven gebeurt op een achtergrondthread (op volgorde),
+/// zodat een AI-klik of agentstap daar niet op hoeft te wachten.
+enum Job {
+    Image(u64, String, RgbaImage),
+    Finish(u64, String),
+}
+
+fn worker() -> &'static std::sync::mpsc::Sender<Job> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<Job>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        std::thread::spawn(move || {
+            for job in rx {
+                match job {
+                    Job::Image(id, label, img) => store_image(id, &label, &img),
+                    Job::Finish(id, result) => store_finish(id, &result),
+                }
+            }
+        });
+        tx
+    })
+}
+
 pub fn add_image(id: u64, label: &str, img: &RgbaImage) {
+    if worker().send(Job::Image(id, label.into(), img.clone())).is_err() {
+        store_image(id, label, img);
+    }
+}
+
+fn store_image(id: u64, label: &str, img: &RgbaImage) {
+    if !ENTRIES.lock().unwrap().iter().any(|e| e.id == id) {
+        return;
+    }
     let (small, _) = vision::scaled(img, 1600);
     let bytes = vision::jpeg(&small, 80);
     let mut list = ENTRIES.lock().unwrap();
@@ -99,6 +131,12 @@ pub fn add_image(id: u64, label: &str, img: &RgbaImage) {
 }
 
 pub fn finish(id: u64, result: &str) {
+    if worker().send(Job::Finish(id, result.into())).is_err() {
+        store_finish(id, result);
+    }
+}
+
+fn store_finish(id: u64, result: &str) {
     let mut list = ENTRIES.lock().unwrap();
     if let Some(e) = list.iter_mut().find(|e| e.id == id) {
         e.result = result.into();

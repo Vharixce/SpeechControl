@@ -12,6 +12,14 @@ fn enigo() -> Result<Enigo, String> {
 
 /// Waar we de vorige keer in een tekstveld hebben geklikt: (x, y, venster).
 static LAST_CLICK: Mutex<Option<(i32, i32, isize)>> = Mutex::new(None);
+/// Waar het programma zelf de muis heeft achtergelaten (na een klik van de AI of een toets).
+static PLACED: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+/// De muis staat hier door het programma, niet door jou: tekst gaat dan naar het veld dat nu de
+/// focus heeft, zonder nog eens op dezelfde plek te klikken (dat zou bijv. een tweede tabblad openen).
+pub fn mark_placed() {
+    *PLACED.lock().unwrap() = Some(win::cursor_pos());
+}
 
 /// Zorg dat het juiste tekstveld de focus heeft.
 /// UnderMouse: klik in het veld onder de muis, maar alleen als de muis verplaatst is
@@ -19,10 +27,12 @@ static LAST_CLICK: Mutex<Option<(i32, i32, isize)>> = Mutex::new(None);
 /// Staat de muis boven SpeechControl zelf, dan gaat de tekst naar het laatst actieve venster.
 pub fn focus_target(target: InsertTarget) -> Result<(), String> {
     win::wait_modifiers_released();
-    if target == InsertTarget::UnderMouse {
+    let placed = *PLACED.lock().unwrap() == Some(win::cursor_pos());
+    if target == InsertTarget::UnderMouse && !placed {
         if let Some(spot @ (x, y, root)) = win::window_under_cursor() {
             let mut last = LAST_CLICK.lock().unwrap();
             if win::foreground_window() != root || *last != Some(spot) {
+                agent::test_guard(root)?;
                 let mut e = enigo()?;
                 win::set_cursor_pos(x, y);
                 e.button(Button::Left, Direction::Click).map_err(|x| x.to_string())?;
@@ -41,6 +51,7 @@ pub fn insert_text(text: &str, method: InsertMethod, target: InsertTarget) -> Re
         return Ok(());
     }
     focus_target(target)?;
+    agent::test_guard(win::foreground_window())?;
     match method {
         InsertMethod::Type => enigo()?.text(text).map_err(|e| e.to_string()),
         InsertMethod::Paste => {
@@ -56,6 +67,33 @@ pub fn insert_text(text: &str, method: InsertMethod, target: InsertTarget) -> Re
             Ok(())
         }
     }
+}
+
+/// Druk toetsen in het actieve venster (spraakopdracht "press enter").
+pub fn press_in_target(combo: &str) -> Result<(), String> {
+    win::wait_modifiers_released();
+    win::ensure_target_focus();
+    press_combo(combo)
+}
+
+/// Verplaatst deze combinatie de cursor naar een ander veld of venster (nieuw tabblad, startmenu, zoekbalk)?
+fn moves_focus(combo: &str) -> bool {
+    let c = combo.trim().to_lowercase();
+    ["tab", "win", "f6"].iter().any(|k| c.split('+').any(|p| p.trim() == *k))
+        || ["ctrl+t", "ctrl+n", "ctrl+l", "ctrl+f", "ctrl+k", "ctrl+e", "ctrl+w", "ctrl+shift+t", "ctrl+shift+n"].contains(&c.as_str())
+}
+
+/// Scroll waar de muis nu staat, in stukjes zodat elk programma het bijhoudt.
+pub fn scroll_here(amount: i32) -> Result<(), String> {
+    let mut e = enigo()?;
+    let mut left = amount;
+    while left != 0 {
+        let n = left.clamp(-10, 10);
+        e.scroll(n, Axis::Vertical).map_err(|x| x.to_string())?;
+        left -= n;
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    Ok(())
 }
 
 /// Kopieer de huidige selectie (Ctrl+C) en geef de tekst terug.
@@ -113,6 +151,9 @@ fn parse_key(name: &str) -> Result<Key, String> {
         "playpause" => Key::MediaPlayPause,
         "next" => Key::MediaNextTrack,
         "prev" | "previous" => Key::MediaPrevTrack,
+        // VK_OEM_PLUS / VK_OEM_MINUS: "ctrl+plus" om in te zoomen
+        "plus" | "=" => Key::Other(0xBB),
+        "minus" | "-" => Key::Other(0xBD),
         _ => {
             if let Some(num) = n.strip_prefix('f').and_then(|r| r.parse::<u32>().ok()) {
                 if (1..=24).contains(&num) {
@@ -137,6 +178,7 @@ fn parse_key(name: &str) -> Result<Key, String> {
 /// Druk een combinatie zoals "ctrl+shift+s". Meerdere combinaties scheiden met komma's.
 pub fn press_combo(spec: &str) -> Result<(), String> {
     let mut e = enigo()?;
+    agent::test_guard(win::foreground_window())?;
     for combo in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let keys = combo.split('+').map(parse_key).collect::<Result<Vec<_>, _>>()?;
         let (last, mods) = keys.split_last().ok_or("empty key combination")?;
@@ -148,6 +190,9 @@ pub fn press_combo(spec: &str) -> Result<(), String> {
             let _ = e.key(*m, Direction::Release);
         }
         r?;
+        if moves_focus(combo) {
+            mark_placed();
+        }
         std::thread::sleep(Duration::from_millis(30));
     }
     Ok(())
@@ -171,6 +216,7 @@ pub fn scroll_at(x: i32, y: i32, amount: i32) -> Result<(), String> {
 }
 
 pub fn click_at(x: i32, y: i32, button: MouseButton, double: bool) -> Result<(), String> {
+    agent::test_guard(win::root_at(x, y))?;
     let mut e = enigo()?;
     win::set_cursor_pos(x, y);
     // Een kleine beweging via enigo zodat apps de muis echt "zien" bewegen
@@ -186,11 +232,12 @@ pub fn click_at(x: i32, y: i32, button: MouseButton, double: bool) -> Result<(),
         std::thread::sleep(Duration::from_millis(60));
         e.button(b, Direction::Click).map_err(|x| x.to_string())?;
     }
+    mark_placed();
     Ok(())
 }
 
 /// Voer de stappen van een spraakcommando uit.
-pub fn run_steps(steps: &[Step], cfg: &Config, log: &mut dyn FnMut(String)) -> Result<(), String> {
+pub fn run_steps(steps: &[Step], cfg: &Config, host: &dyn agent::Host) -> Result<(), String> {
     let method = cfg.insert_method;
     win::wait_modifiers_released();
     win::ensure_target_focus();
@@ -200,7 +247,7 @@ pub fn run_steps(steps: &[Step], cfg: &Config, log: &mut dyn FnMut(String)) -> R
             Step::Type { text } => insert_text(text, method, InsertTarget::LastWindow)?,
             Step::Click { x, y, button, double } => click_at(*x, *y, *button, *double)?,
             Step::Wait { ms } => std::thread::sleep(Duration::from_millis(*ms as u64)),
-            Step::AiClick { instruction, button, double } => agent::ai_click(cfg, instruction, *button, *double, log)?,
+            Step::AiClick { instruction, button, double } => agent::ai_click(cfg, instruction, *button, *double, host)?,
             Step::ClickImage { path, threshold, button, double, timeout_ms } => {
                 let template = vision::load_template(path)?;
                 let start = Instant::now();
@@ -222,7 +269,7 @@ pub fn run_steps(steps: &[Step], cfg: &Config, log: &mut dyn FnMut(String)) -> R
                         if found {
                             let h = hit.unwrap();
                             history::finish(hid, &format!("✓ Found at ({}, {}), match {score:.0}%", h.x, h.y));
-                            log(format!("Image found at ({}, {}), match {score:.0}%", h.x, h.y));
+                            host.log(format!("Image found at ({}, {}), match {score:.0}%", h.x, h.y));
                             click_at(h.x, h.y, *button, *double)?;
                             break;
                         }

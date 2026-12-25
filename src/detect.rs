@@ -157,9 +157,47 @@ fn drop_stale(els: &mut Vec<UiElement>, texts: &[(String, Rect)]) {
 
 /// Elementen waarvan de naam woorden uit de opdracht bevat, beste eerst (index, score).
 /// Helpt het model in een lange lijst ("Cargo.toml in de Verkenner" -> tekst "Cargo.toml").
+/// Woorden die mensen zeggen (Nederlands/Engels) -> namen die knoppen in Windows vaak hebben.
+/// Kleinere modellen leggen dat verband zelf minder goed ("zoek icoon" -> "Search", "tandwiel" -> "Manage").
+const SYNONYMS: &[(&[&str], &[&str])] = &[
+    (&["zoek", "zoeken", "vergrootglas", "magnifying", "search", "find"], &["search", "find"]),
+    (&["instellingen", "settings", "gear", "tandwiel", "cog", "manage"], &["settings", "manage", "preferences"]),
+    (&["verstuur", "versturen", "stuur", "verzend", "verzenden", "send", "submit"], &["send", "submit"]),
+    (&["sluit", "sluiten", "kruisje", "close"], &["close"]),
+    (&["play", "afspelen", "uitvoeren", "run", "start", "starten"], &["run", "play", "start"]),
+    (&["microfoon", "microphone", "dicteer", "dicteren", "dictation"], &["microphone", "voice", "dictation", "record"]),
+    (&["terug", "back"], &["back"]),
+    (&["vooruit", "forward"], &["forward"]),
+    (&["vernieuw", "vernieuwen", "refresh", "reload"], &["refresh", "reload"]),
+    (&["opslaan", "save"], &["save"]),
+    (&["nieuw", "nieuwe", "toevoegen", "plus", "add", "new"], &["new", "add"]),
+    (&["verwijder", "verwijderen", "prullenbak", "delete", "trash"], &["delete", "remove", "trash"]),
+    (&["bestanden", "verkenner", "explorer", "files"], &["explorer", "files"]),
+    (&["minimaliseer", "minimaliseren", "minimize"], &["minimize"]),
+    (&["maximaliseer", "maximaliseren", "maximize"], &["maximize", "restore"]),
+    (&["volume", "luidspreker", "speaker", "geluid", "sound"], &["volume", "speakers", "sound"]),
+    (&["meer", "opties", "puntjes", "dots", "more", "options"], &["more", "options", "actions"]),
+    (&["annuleer", "annuleren", "cancel"], &["cancel"]),
+    (&["kopieer", "kopiëren", "copy"], &["copy"]),
+    (&["plak", "plakken", "paste"], &["paste"]),
+    (&["bijlage", "paperclip", "attach"], &["attach"]),
+    (&["extensies", "extensions"], &["extensions"]),
+];
+
 pub fn name_matches(els: &[UiElement], instruction: &str, max: usize) -> Vec<usize> {
     let squash = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
     let ws = words(instruction);
+    // Synoniemen tellen mee alsof ze een woord van 4 letters zijn (dus net genoeg voor een hint).
+    let mut extra: Vec<String> = Vec::new();
+    for (said, names) in SYNONYMS {
+        if ws.iter().any(|w| said.contains(&w.as_str())) {
+            for n in names.iter().map(|n| n.to_string()) {
+                if !ws.contains(&n) && !extra.contains(&n) {
+                    extra.push(n);
+                }
+            }
+        }
+    }
     let mut scored: Vec<(usize, usize)> = els
         .iter()
         .enumerate()
@@ -167,7 +205,9 @@ pub fn name_matches(els: &[UiElement], instruction: &str, max: usize) -> Vec<usi
         .map(|(i, e)| {
             let n = squash(&e.name);
             // Langere woorden tellen zwaarder ("cargotoml" meer dan "het")
-            (i, ws.iter().filter(|w| n.contains(w.as_str())).map(|w| w.chars().count().pow(2)).sum())
+            let own: usize = ws.iter().filter(|w| n.contains(w.as_str())).map(|w| w.chars().count().pow(2)).sum();
+            let syn: usize = extra.iter().filter(|w| n.contains(w.as_str())).map(|w| w.chars().count().pow(2).max(16)).sum();
+            (i, own + syn)
         })
         .filter(|(_, s)| *s >= 16)
         .collect();
@@ -200,6 +240,18 @@ mod tests {
         drop_stale(&mut els, &texts);
         let names: Vec<_> = els.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["Cargo.toml", "icon only"]);
+    }
+
+    #[test]
+    fn synonym_hints() {
+        let mk = |name: &str| UiElement { name: name.into(), kind: "button", rect: (0, 0, 20, 20), source: Source::Windows };
+        let els = vec![mk("Manage"), mk("Search (Ctrl+Shift+F)"), mk("Run Code (Ctrl+Alt+N)"), mk("Send message"), mk("Terminal")];
+        let names = |q: &str| name_matches(&els, q, 8).into_iter().map(|i| els[i].name.clone()).collect::<Vec<_>>();
+        assert_eq!(names("het tandwiel icoon linksonder"), ["Manage"]);
+        assert_eq!(names("het zoek icoon (vergrootglas)"), ["Search (Ctrl+Shift+F)"]);
+        assert_eq!(names("the play button"), ["Run Code (Ctrl+Alt+N)"]);
+        assert_eq!(names("de verstuur knop"), ["Send message"]);
+        assert!(names("de blauwe knop").is_empty());
     }
 
     #[test]

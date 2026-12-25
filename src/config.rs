@@ -3,6 +3,16 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Hoeveel de AI hardop zegt.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TalkLevel {
+    Off,
+    /// Alleen vragen, problemen en resultaten.
+    Important,
+    /// Ook zijn gedachten bij elke stap.
+    All,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SttProvider {
     Mistral,
@@ -32,6 +42,8 @@ pub enum InsertMethod {
 /// Hoe commando's herkend worden in tekst die niet met het commando- of schrijfwoord begint.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CommandDetection {
+    /// Alles is een commando, behalve wat na het schrijfwoord komt (zie plan.rs).
+    Commands,
     /// Alleen na het commandowoord; de rest is altijd tekst.
     Explicit,
     /// Ook herkennen aan de ingestelde zinnen (zoals vroeger).
@@ -191,6 +203,12 @@ pub struct Config {
     pub ai_verify: bool,
     /// Bij een mislukte controle nog één keer proberen.
     pub ai_retry: bool,
+    /// Snel Mistral-model: voor het controleren van klikken, en voor alles als `fast_mode` aan staat.
+    pub mistral_fast_model: String,
+    /// Model dat gesproken zinnen omzet in opdrachten (alleen tekst, geen screenshots).
+    pub mistral_command_model: String,
+    /// Alleen het snelle model gebruiken (sneller, ruimere limiet, iets minder precies).
+    pub fast_mode: bool,
 
     // --- Agent (zoals Skydive: spraaktaak -> meerdere stappen op het scherm) ---
     /// Sneltoets: ingedrukt houden of drukken, taak inspreken, de agent voert hem uit.
@@ -200,8 +218,22 @@ pub struct Config {
     pub agent_max_steps: u32,
     /// Vraag toestemming voor versturen/verwijderen/kopen.
     pub agent_confirm: bool,
-    /// Lees het resultaat hardop voor.
+    /// Oud (t/m versie 3): resultaat voorlezen. Vervangen door `talk`; alleen nog voor `migrate`.
     pub agent_speak: bool,
+    /// Hoeveel de AI hardop tegen je praat tijdens AI-klikken en agent-taken.
+    pub talk: TalkLevel,
+    /// Herhaal de taak hardop voordat de agent begint.
+    pub agent_repeat: bool,
+    /// ... en wacht op "ja" voordat hij echt begint.
+    pub agent_confirm_start: bool,
+    /// De AI mag vragen stellen als iets onduidelijk of niet te vinden is.
+    pub agent_ask: bool,
+    /// Negeer de microfoon terwijl de AI praat (anders hoort hij zichzelf via de speakers).
+    pub mute_while_talking: bool,
+    /// Klein statusvenster op het scherm (bezig / wacht op jou / klaar).
+    pub status_panel: bool,
+    /// Laat het statusvenster klein staan ("Ready") als er niets loopt.
+    pub status_always: bool,
 
     // --- Screenshot-geschiedenis ---
     /// Screenshots permanent op schijf bewaren (anders alleen in het geheugen).
@@ -218,7 +250,7 @@ pub struct Config {
     pub config_version: u32,
 }
 
-const CONFIG_VERSION: u32 = 3;
+const CONFIG_VERSION: u32 = 5;
 
 impl Default for Config {
     fn default() -> Self {
@@ -252,7 +284,7 @@ impl Default for Config {
             stop_word: "stop dictation".into(),
             command_words: "command, commando".into(),
             write_words: "write, schrijf".into(),
-            command_detection: CommandDetection::Phrases,
+            command_detection: CommandDetection::Commands,
             unknown_command_to_agent: true,
             commands: vec![
                 VoiceCommand {
@@ -281,11 +313,24 @@ impl Default for Config {
             claude_vision_model: "claude-sonnet-5-6".into(),
             ai_verify: true,
             ai_retry: true,
+            // Getest 2026-12-25: mistral-5-flash koos 14/14 vakken goed in ~1,3 s (large: 14/14 in ~3,7 s,
+            // small en medium 11/14) en controleerde klikken 4/4 goed; ruimere limiet dan large (41 tegen 18 per minuut).
+            mistral_fast_model: "mistral-5-flash".into(),
+            // Getest 2026-12-25 met zinnen uit het logboek: nano 40/40 in ~0,6 s, flash 38/40 in ~1,1 s, small 30/40.
+            mistral_command_model: "mistral-5-nano".into(),
+            fast_mode: true,
             hotkey_agent: "ctrl+alt+k".into(),
             agent_words: "hey computer, hé computer, hee computer".into(),
             agent_max_steps: 15,
             agent_confirm: true,
             agent_speak: true,
+            talk: TalkLevel::All,
+            agent_repeat: true,
+            agent_confirm_start: false,
+            agent_ask: true,
+            mute_while_talking: true,
+            status_panel: true,
+            status_always: true,
             save_screenshots: true,
             screen_ocr: true,
             live_boxes: false,
@@ -344,6 +389,13 @@ impl Config {
             // Getest: "large" kiest veel beter het juiste vak uit een lange lijst (11/11 tegen 7/11).
             self.mistral_vision_model = "mistral-large-latest".into();
         }
+        if self.config_version < 4 && !self.agent_speak {
+            self.talk = TalkLevel::Off;
+        }
+        if self.config_version < 5 && self.command_detection != CommandDetection::Explicit {
+            // De oude standen typten alles wat ze niet als commando kenden ("press enter", "open Discord").
+            self.command_detection = CommandDetection::Commands;
+        }
         // Paden naar voorbeeldplaatjes uit de tijd dat de map nog SpraakTool/ScreenControl heette.
         for c in &mut self.commands {
             for st in &mut c.steps {
@@ -357,6 +409,21 @@ impl Config {
             }
         }
         self.config_version = CONFIG_VERSION;
+    }
+
+    /// Instellingen zoals de AI-klik en agent ze gebruiken: in de snelle modus het snelle model.
+    pub fn for_vision(&self) -> Config {
+        let mut c = self.clone();
+        if c.fast_mode && !c.mistral_fast_model.trim().is_empty() {
+            c.mistral_vision_model = c.mistral_fast_model.clone();
+        }
+        c
+    }
+
+    /// Model voor de controle na een klik (Mistral): het snelle model.
+    pub fn check_model(&self) -> Option<&str> {
+        let m = self.mistral_fast_model.trim();
+        (!m.is_empty()).then_some(m)
     }
 
     pub fn save(&self) -> Result<(), String> {
