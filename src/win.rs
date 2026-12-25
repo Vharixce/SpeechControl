@@ -103,6 +103,46 @@ pub fn taskbar() -> isize {
     unsafe { windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW(class.as_ptr(), std::ptr::null()) as isize }
 }
 
+/// Zichtbare, niet-geminimaliseerde hoofdvensters die (deels) op `screen` liggen, van voor naar achter.
+pub fn visible_windows(screen: (i32, i32, i32, i32)) -> Vec<isize> {
+    use windows_sys::Win32::Foundation::{LPARAM, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+        WS_EX_TRANSPARENT,
+    };
+    struct Ctx {
+        screen: (i32, i32, i32, i32),
+        out: Vec<isize>,
+    }
+    unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> i32 {
+        unsafe {
+            let ctx = &mut *(l as *mut Ctx);
+            if IsWindowVisible(h) == 0 || IsIconic(h) != 0 {
+                return 1;
+            }
+            let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+            if ex & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT) != 0 {
+                return 1;
+            }
+            let mut r: RECT = std::mem::zeroed();
+            if GetWindowRect(h, &mut r) == 0 || r.right - r.left < 80 || r.bottom - r.top < 40 {
+                return 1;
+            }
+            let (sx, sy, sw, sh) = ctx.screen;
+            if r.right <= sx || r.bottom <= sy || r.left >= sx + sw || r.top >= sy + sh {
+                return 1;
+            }
+            ctx.out.push(h as isize);
+            1
+        }
+    }
+    let mut ctx = Ctx { screen, out: Vec::new() };
+    unsafe {
+        EnumWindows(Some(cb), &mut ctx as *mut Ctx as LPARAM);
+    }
+    ctx.out
+}
+
 pub fn foreground_window() -> isize {
     unsafe { GetForegroundWindow() as isize }
 }

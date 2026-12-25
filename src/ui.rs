@@ -6,7 +6,8 @@ use crate::config::{
     VoiceCommand,
 };
 use crate::engine::{Cmd, Shared};
-use crate::{agent, audio, history, input, vision, win};
+use crate::uia::Source;
+use crate::{agent, audio, history, input, overlay, vision, win};
 use crossbeam_channel::Sender;
 use eframe::egui::{self, Color32, RichText, vec2};
 use global_hotkey::hotkey::HotKey;
@@ -148,6 +149,11 @@ impl App {
     }
 
     fn sync_config(&mut self, ctx: &egui::Context) {
+        overlay::ENABLED.store(self.cfg.live_boxes, Ordering::Relaxed);
+        overlay::EXTRA.store(self.cfg.screen_ocr, Ordering::Relaxed);
+        if self.cfg.live_boxes {
+            ctx.request_repaint_after(std::time::Duration::from_millis(1000));
+        }
         if self.cfg != self.saved {
             *self.shared.cfg.write().unwrap() = self.cfg.clone();
             self.saved = self.cfg.clone();
@@ -823,6 +829,38 @@ impl App {
         ui.checkbox(&mut c.ai_retry, "Retry once if the check fails");
         ui.checkbox(&mut c.agent_speak, "Read the result aloud");
         ui.label(RichText::new("Several trigger words: separate them with commas.").weak());
+
+        ui.add_space(8.0);
+        ui.heading("Detection (what can be clicked)");
+        ui.checkbox(&mut c.screen_ocr, "Also find text (OCR) and icons on the screen, and look closer if nothing matches")
+            .on_hover_text(
+                "Windows does not report everything (e.g. text in images, some apps and icons). With this on, the \
+                 screen is also read with the built-in Windows OCR and searched for icons. If the AI still finds \
+                 nothing, it zooms in on the right area and searches again for small text and icons.",
+            );
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut c.live_boxes, "Show the clickable boxes live on screen");
+            if c.live_boxes {
+                let n = overlay::COUNT.load(Ordering::Relaxed);
+                ui.label(RichText::new(format!("{n} boxes")).weak());
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let sw = |ui: &mut egui::Ui, c: [u8; 4], t: &str| {
+                ui.label(RichText::new("■").color(Color32::from_rgb(c[0], c[1], c[2])));
+                ui.label(RichText::new(t).weak());
+            };
+            sw(ui, vision::source_color(Source::Windows), "Windows element");
+            sw(ui, vision::source_color(Source::Text), "text (OCR)");
+            sw(ui, vision::source_color(Source::Icon), "icon (image analysis)");
+        });
+        ui.label(
+            RichText::new(
+                "The boxes follow the screen your mouse is on and refresh about every second. You can click straight \
+                 through them, and they never appear in screenshots. The numbers are the ones the AI sees.",
+            )
+            .weak(),
+        );
     }
 
     // ------------------------------------------------------------------ history

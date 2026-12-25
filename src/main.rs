@@ -6,9 +6,12 @@ mod api;
 mod audio;
 mod commands;
 mod config;
+mod detect;
 mod engine;
 mod history;
 mod input;
+mod ocr;
+mod overlay;
 mod realtime;
 mod speech;
 mod uia;
@@ -21,6 +24,7 @@ use std::sync::Arc;
 fn main() -> eframe::Result {
     win::set_dpi_aware();
     win::start_focus_tracker();
+    overlay::start();
     history::load_saved();
 
     let shared = Arc::new(engine::Shared::default());

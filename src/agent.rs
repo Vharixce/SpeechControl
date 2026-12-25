@@ -1,7 +1,8 @@
 //! AI-klik en agent (zoals OpenAI Skydive): screenshot -> vision-model -> actie -> controleren.
 
 use crate::config::{Config, InsertTarget, MouseButton};
-use crate::{api, history, input, uia, vision, win};
+use crate::uia::{Source, UiElement};
+use crate::{api, detect, history, input, vision, win};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -385,57 +386,143 @@ fn around(shot: &Shot, cell: (f32, f32, f32, f32), margin: f32) -> (i32, i32, i3
     (rx as i32, ry as i32, rw as i32, rh as i32)
 }
 
-/// Methode 1: laat het model kiezen uit de elementen die Windows (UI Automation) meldt.
-/// Exacte posities; werkt in de meeste gewone programma's (niet in games of tekenprogramma's).
-fn uia_pick(
+/// Laat het model een genummerd vak kiezen. `els` in schermcoördinaten; `to_view` zet een rechthoek om
+/// naar pixels van `view` (het beeld dat het model ziet). Geeft (index, beschrijving) en het gemarkeerde beeld.
+#[allow(clippy::too_many_arguments)]
+fn marks_pick(
+    cfg: &Config,
+    view: &RgbaImage,
+    els: &[UiElement],
+    to_view: &dyn Fn((i32, i32, i32, i32)) -> (i32, i32, i32, i32),
+    zoomed: bool,
+    instruction: &str,
+    feedback: &str,
+) -> Result<(Option<(usize, String)>, RgbaImage), String> {
+    let mut marked = view.clone();
+    let mut list = String::new();
+    let (t, sc) = if zoomed { (2, 2) } else { (1, 1) };
+    for (i, e) in els.iter().enumerate() {
+        let (x, y, w, h) = to_view(e.rect);
+        vision::draw_box_ex(&mut marked, x, y, w.max(2), h.max(2), i + 1, vision::source_color(e.source), t, sc);
+        list.push_str(&format!("{}: {} at ({}, {})\n", i + 1, detect::describe(e), x + w / 2, y + h / 2));
+    }
+    let what = if zoomed { "zoomed-in part of the screen" } else { "screenshot" };
+    let matches = detect::name_matches(els, instruction, 8);
+    let hint = if matches.is_empty() {
+        String::new()
+    } else {
+        let m: Vec<String> = matches.iter().map(|&i| format!("{}: {}", i + 1, detect::describe(&els[i]))).collect();
+        format!("Boxes whose name contains words from the target (check these first, but they can be wrong):\n{}\n\n", m.join("\n"))
+    };
+    let prompt = format!(
+        "The {what} ({}x{} px) shows numbered boxes around things that can be clicked. Blue boxes are elements that \
+         Windows reports (with their names), yellow boxes are text read from the screen, magenta boxes are icons or \
+         buttons found visually (no name: look at the image to see what they are).\n\
+         List (number: type \"name\" at (x, y) center in image pixels):\n{list}\n{hint}\
+         Target to click: \"{instruction}\" (may be Dutch or English; e.g. \"stuur knop\" = send button). {ASSISTANT_NOTE}\n{feedback}\n\
+         Pick the box that best matches the target, using both the names and the image. Names often differ from \
+         the user's words (a microphone button may be called \"Start recording\" or \"Voice dictation\", a send button \
+         may be an arrow icon). Elements of type \"text\" (and yellow boxes) are only labels or titles: when the target \
+         is an icon, button or tab, choose the button/tab/icon itself, not a text label or panel title that merely \
+         contains the same words. Answer with ONLY a JSON object: {{\"found\": true, \"id\": 12, \"element\": \"short description\"}} \
+         or {{\"found\": false, \"reason\": \"...\"}} if none of the boxes is the target.",
+        view.width(),
+        view.height()
+    );
+    let ans = api::vision(cfg, &prompt, &[vision::jpeg(&marked, 85)])?;
+    let v = parse_json(&ans).ok_or_else(|| format!("The AI gave no usable answer: {ans}"))?;
+    if !truthy(&v, "found") {
+        return Ok((None, marked));
+    }
+    let Some(id) = num(&v, "id").map(|i| i as usize) else { return Ok((None, marked)) };
+    let Some(e) = els.get(id.wrapping_sub(1)) else { return Ok((None, marked)) };
+    let mut desc = detect::describe(e);
+    let said = text(&v, "element");
+    if e.source == Source::Icon && !said.is_empty() {
+        desc = format!("icon ({said})");
+    }
+    Ok((Some((id - 1, desc)), marked))
+}
+
+/// Methode 1: kies uit alles wat op het hele scherm gevonden is (Windows-elementen, tekst, iconen).
+fn screen_pick(
     cfg: &Config,
     shot: &Shot,
+    els: &[UiElement],
     instruction: &str,
     feedback: &str,
     hid: u64,
     attempt: u32,
 ) -> Result<Option<((i32, i32), String)>, String> {
-    let screen = (shot.origin.0, shot.origin.1, shot.img.width() as i32, shot.img.height() as i32);
-    let els = match uia::elements(&uia::candidate_windows(screen), screen) {
-        Ok(e) if e.len() >= 3 => e,
-        _ => return Ok(None),
-    };
-    let (small, s) = vision::scaled(&shot.img, SEND_W);
-    let mut marked = small.clone();
-    let colors = [[255, 0, 255, 255], [0, 200, 255, 255], [255, 160, 0, 255], [0, 230, 90, 255]];
-    let mut list = String::new();
-    for (i, e) in els.iter().enumerate() {
-        let x = ((e.rect.0 - shot.origin.0) as f32 / s) as i32;
-        let y = ((e.rect.1 - shot.origin.1) as f32 / s) as i32;
-        let (w, h) = ((e.rect.2 as f32 / s) as i32, (e.rect.3 as f32 / s) as i32);
-        vision::draw_box(&mut marked, x, y, w.max(2), h.max(2), i + 1, colors[i % colors.len()]);
-        list.push_str(&format!("{}: {} \"{}\" at ({}, {})\n", i + 1, e.kind, e.name, x + w / 2, y + h / 2));
-    }
-    let prompt = format!(
-        "The screenshot ({}x{} px) shows numbered boxes around the clickable elements that Windows reports. \
-         Their list (number: type \"name\" at (x, y) center in image pixels):\n{list}\n\
-         Target to click: \"{instruction}\" (may be Dutch or English; e.g. \"stuur knop\" = send button). {ASSISTANT_NOTE}\n{feedback}\n\
-         Pick the element that best matches the target, using both the names and the screenshot. Names often differ from \
-         the user's words (a microphone button may be called \"Start recording\" or \"Voice dictation\", a send button may be an arrow). \
-         Answer with ONLY a JSON object: {{\"found\": true, \"id\": 12, \"element\": \"short description\"}} \
-         or {{\"found\": false, \"reason\": \"...\"}} if none of the listed elements is the target.",
-        small.width(),
-        small.height()
-    );
-    let ans = api::vision(cfg, &prompt, &[vision::jpeg(&marked, 85)])?;
-    let v = parse_json(&ans).ok_or_else(|| format!("The AI gave no usable answer: {ans}"))?;
-    history::add_image(hid, &format!("Attempt {attempt}: Windows elements"), &marked);
-    if !truthy(&v, "found") {
+    if els.len() < 3 {
         return Ok(None);
     }
-    let Some(id) = num(&v, "id").map(|i| i as usize) else { return Ok(None) };
-    let Some(e) = els.get(id.wrapping_sub(1)) else { return Ok(None) };
-    let (cx, cy) = e.center();
-    let element = format!("{} \"{}\"", e.kind, e.name);
-    Ok(Some(((cx - shot.origin.0, cy - shot.origin.1), element)))
+    let (small, s) = vision::scaled(&shot.img, SEND_W);
+    let o = shot.origin;
+    let to_view = move |r: (i32, i32, i32, i32)| {
+        (((r.0 - o.0) as f32 / s) as i32, ((r.1 - o.1) as f32 / s) as i32, (r.2 as f32 / s) as i32, (r.3 as f32 / s) as i32)
+    };
+    let (hit, marked) = marks_pick(cfg, &small, els, &to_view, false, instruction, feedback)?;
+    history::add_image(hid, &format!("Attempt {attempt}: everything found on screen"), &marked);
+    Ok(hit.map(|(i, d)| {
+        let (cx, cy) = els[i].center();
+        ((cx - o.0, cy - o.1), d)
+    }))
 }
 
-/// Zoek een element: eerst via Windows UI Automation (exact), anders met een raster in drie stappen.
+/// Methode 2 ("fijner kijken"): vergroot het gebied `region` (lokale pixels) en zoek daar opnieuw naar
+/// tekst en iconen, nu ook kleine. Windows-elementen in dat gebied doen ook mee.
+#[allow(clippy::too_many_arguments)]
+fn zoom_pick(
+    cfg: &Config,
+    shot: &Shot,
+    region: (i32, i32, i32, i32),
+    screen_els: &[UiElement],
+    instruction: &str,
+    feedback: &str,
+    hid: u64,
+    attempt: u32,
+) -> Result<Option<((i32, i32), String)>, String> {
+    let (rx, ry, rw, rh) = region;
+    let crop = imageops::crop_imm(&shot.img, rx as u32, ry as u32, rw as u32, rh as u32).to_image();
+    let f = (SEND_W as f32 / rw as f32).clamp(1.0, 4.0);
+    let view = imageops::resize(
+        &crop,
+        (rw as f32 * f).round() as u32,
+        (rh as f32 * f).round() as u32,
+        imageops::FilterType::CatmullRom,
+    );
+    let origin = (shot.origin.0 + rx, shot.origin.1 + ry);
+    let inside = |e: &&UiElement| {
+        let (cx, cy) = e.center();
+        e.source == Source::Windows && cx >= origin.0 && cy >= origin.1 && cx < origin.0 + rw && cy < origin.1 + rh
+    };
+    let mut els: Vec<UiElement> = screen_els.iter().filter(inside).cloned().collect();
+    detect::add_visual(&mut els, &view, f, &crop, origin, 6, 72, 28.0);
+    if els.is_empty() {
+        return Ok(None);
+    }
+    let to_view = move |r: (i32, i32, i32, i32)| {
+        (
+            ((r.0 - origin.0) as f32 * f) as i32,
+            ((r.1 - origin.1) as f32 * f) as i32,
+            (r.2 as f32 * f) as i32,
+            (r.3 as f32 * f) as i32,
+        )
+    };
+    let (hit, marked) = marks_pick(cfg, &view, &els, &to_view, true, instruction, feedback)?;
+    history::add_image(hid, &format!("Attempt {attempt}: looking closer"), &marked);
+    Ok(hit.map(|(i, d)| {
+        let (cx, cy) = els[i].center();
+        ((cx - shot.origin.0, cy - shot.origin.1), d)
+    }))
+}
+
+/// Zoek een element:
+/// 1. tussen alles wat op het scherm gevonden is (Windows-elementen, tekst via OCR, iconen);
+/// 2. niet gevonden: raster om het gebied te bepalen, daar inzoomen en fijner zoeken naar tekst en iconen;
+/// 3. nog steeds niet: verder inzoomen met het raster.
+///
 /// Geeft (lokaal punt, beschrijving) terug, of None als het niet gevonden is.
 fn locate(
     cfg: &Config,
@@ -445,7 +532,8 @@ fn locate(
     hid: u64,
     attempt: u32,
 ) -> Result<Option<((i32, i32), String)>, String> {
-    if let Some(hit) = uia_pick(cfg, shot, instruction, feedback, hid, attempt)? {
+    let els = detect::screen_elements(&shot.img, shot.origin, cfg.screen_ocr);
+    if let Some(hit) = screen_pick(cfg, shot, &els, instruction, feedback, hid, attempt)? {
         return Ok(Some(hit));
     }
     let full = (0, 0, shot.img.width() as i32, shot.img.height() as i32);
@@ -454,8 +542,13 @@ fn locate(
     };
     history::add_image(hid, &format!("Attempt {attempt}: grid 1"), &ov);
     let target = if element.is_empty() { instruction.to_string() } else { format!("{instruction} ({element})") };
+    if cfg.screen_ocr {
+        if let Some(hit) = zoom_pick(cfg, shot, around(shot, cell, 1.0), &els, &target, feedback, hid, attempt)? {
+            return Ok(Some(hit));
+        }
+    }
     let mut best = cell;
-    // Stap 2 en 3: inzoomen rond de gekozen cel
+    // Verder inzoomen rond de gekozen cel
     for (stage, (cols, rows)) in [(2, (8u32, 6u32)), (3, (6, 5))] {
         let region = around(shot, best, 1.0);
         match grid_pick(cfg, shot, region, cols, rows, &target, "", true)? {
@@ -514,6 +607,87 @@ mod tests {
         println!("verify: {:?}", verify(&cfg, &before, &after.img, "click on the Send button in the TargetTest window"));
     }
 
+    /// "Look closer" alone: no Windows elements, only zoomed OCR + icons. Never clicks.
+    #[test]
+    #[ignore]
+    fn zoom_pick_on_real_screen() {
+        win::set_dpi_aware();
+        let mut cfg = Config::load();
+        cfg.mistral_vision_model = "mistral-large-latest".into();
+        let shot = capture_at(10, 10).unwrap();
+        let (w, h) = (shot.img.width() as i32, shot.img.height() as i32);
+        let dir = std::env::var("SPRAAK_TEST_DIR").unwrap();
+        let cases = [
+            ("het luidspreker (volume) icoon in de taakbalk", (w - 420, h - 60, 420, 60)),
+            ("het vergrootglas (Search) icoon in de linkerbalk", (0, 40, 120, 300)),
+            ("de Commit knop", (40, 100, 420, 120)),
+        ];
+        for (i, (t, region)) in cases.iter().enumerate() {
+            let r = zoom_pick(&cfg, &shot, *region, &[], t, "", 0, 1).unwrap();
+            println!("{t:?} in {region:?} -> {r:?}");
+            if let Some(((x, y), _)) = r {
+                let mut img = shot.img.clone();
+                vision::draw_marker(&mut img, x, y);
+                let crop = imageops::crop_imm(&img, region.0 as u32, region.1 as u32, region.2 as u32, region.3 as u32).to_image();
+                crop.save(format!("{dir}/zoom_{i}.png")).unwrap();
+            }
+        }
+    }
+
+    /// Measures Mistral latency: sequential vs. several requests at once with ONE key. Never clicks.
+    #[test]
+    #[ignore]
+    fn parallel_latency() {
+        use std::time::Instant;
+        win::set_dpi_aware();
+        let cfg = Config::load();
+        let shot = capture_at(10, 10).unwrap();
+        let full = (0, 0, shot.img.width() as i32, shot.img.height() as i32);
+        let call = |i: usize| {
+            let t = Instant::now();
+            let r = grid_pick(&cfg, &shot, full, 12, 8, "the Search (magnifying glass) icon", "", false);
+            let ok = match &r {
+                Ok(Some(_)) => "found".to_string(),
+                Ok(None) => "not found".to_string(),
+                Err(e) => format!("ERROR {}", e.chars().take(120).collect::<String>()),
+            };
+            println!("    req {i}: {:>5} ms  {ok}", t.elapsed().as_millis());
+            t.elapsed().as_millis()
+        };
+        let t = Instant::now();
+        let els = detect::screen_elements(&shot.img, shot.origin, true);
+        println!("detect: {} elements in {} ms", els.len(), t.elapsed().as_millis());
+        call(0); // warm up connection
+        println!("sequential x3:");
+        let t = Instant::now();
+        for i in 1..=3 {
+            call(i);
+        }
+        println!("  total {} ms", t.elapsed().as_millis());
+        for n in [2usize, 3, 4] {
+            std::thread::sleep(Duration::from_secs(2));
+            println!("parallel x{n}:");
+            let t = Instant::now();
+            std::thread::scope(|s| {
+                let hs: Vec<_> = (0..n).map(|i| s.spawn(move || call(i + 1))).collect();
+                for h in hs {
+                    h.join().unwrap();
+                }
+            });
+            println!("  total {} ms", t.elapsed().as_millis());
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        println!("detect overlapped with one request:");
+        let t = Instant::now();
+        std::thread::scope(|s| {
+            let a = s.spawn(|| call(1));
+            let b = s.spawn(|| detect::screen_elements(&shot.img, shot.origin, true).len());
+            a.join().unwrap();
+            b.join().unwrap();
+        });
+        println!("  total {} ms", t.elapsed().as_millis());
+    }
+
     /// Only locates (never clicks). Saves marked screenshots to $SPRAAK_TEST_DIR.
     #[test]
     #[ignore]
@@ -532,8 +706,6 @@ mod tests {
             println!("{t:?} -> {r:?} in {:?}", start.elapsed());
             if let Some(((x, y), _)) = r {
                 let mut img = shot.img.clone();
-                let screen = (shot.origin.0, shot.origin.1, shot.img.width() as i32, shot.img.height() as i32);
-                println!("  ({} UI elements on this screen)", uia::elements(&uia::candidate_windows(screen), screen).map(|e| e.len()).unwrap_or(0));
                 vision::draw_marker(&mut img, x, y);
                 img.save(format!("{dir}/locate_{i}.png")).unwrap();
             }

@@ -117,13 +117,110 @@ pub fn grid_overlay(img: &RgbaImage, cols: u32, rows: u32) -> RgbaImage {
     out
 }
 
-/// Rechthoek-omtrek (2 px) met een nummer linksboven.
-pub fn draw_box(img: &mut RgbaImage, x: i32, y: i32, w: i32, h: i32, n: usize, color: [u8; 4]) {
-    fill(img, x, y, w, 1, color);
-    fill(img, x, y + h - 1, w, 1, color);
-    fill(img, x, y, 1, h, color);
-    fill(img, x + w - 1, y, 1, h, color);
-    draw_number(img, x, (y - 7).max(0), n, 1);
+/// Rechthoek-omtrek met dikte `t` en een nummer (grootte `scale`) linksboven.
+pub fn draw_box_ex(img: &mut RgbaImage, x: i32, y: i32, w: i32, h: i32, n: usize, color: [u8; 4], t: i32, scale: i32) {
+    fill(img, x, y, w, t, color);
+    fill(img, x, y + h - t, w, t, color);
+    fill(img, x, y, t, h, color);
+    fill(img, x + w - t, y, t, h, color);
+    draw_number(img, x, (y - 7 * scale).max(0), n, scale);
+}
+
+/// Kleur per soort element: Windows-element, tekst (OCR) of icoon (beeldanalyse).
+pub fn source_color(src: crate::uia::Source) -> [u8; 4] {
+    match src {
+        crate::uia::Source::Windows => [0, 200, 255, 255],
+        crate::uia::Source::Text => [255, 210, 0, 255],
+        crate::uia::Source::Icon => [255, 0, 255, 255],
+    }
+}
+
+/// Kandidaat-iconen en -knoppen zonder naam: losse gebiedjes met veel contrast (randen).
+/// `min`/`max`: grootte in pixels; `thresh`: hoeveel helderheidsverschil als rand telt.
+pub fn find_blobs(img: &RgbaImage, min: i32, max: i32, thresh: f32) -> Vec<(i32, i32, i32, i32)> {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w < 3 || h < 3 {
+        return vec![];
+    }
+    let g: Vec<f32> = img
+        .as_raw()
+        .chunks_exact(4)
+        .map(|p| 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32)
+        .collect();
+    let mut edge = vec![false; w * h];
+    edge.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        if y == 0 || y == h - 1 {
+            return;
+        }
+        for x in 1..w - 1 {
+            let i = y * w + x;
+            let d = (g[i + 1] - g[i - 1]).abs() + (g[i + w] - g[i - w]).abs();
+            row[x] = d > thresh;
+        }
+    });
+    // Verdikken (2 px) zodat de lijntjes van één icoon aan elkaar groeien
+    const R: usize = 2;
+    let mut tmp = vec![false; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let (a, b) = (x.saturating_sub(R), (x + R).min(w - 1));
+            tmp[y * w + x] = edge[y * w + a..=y * w + b].iter().any(|&e| e);
+        }
+    }
+    let mut mask = vec![false; w * h];
+    for y in 0..h {
+        let (a, b) = (y.saturating_sub(R), (y + R).min(h - 1));
+        for x in 0..w {
+            mask[y * w + x] = (a..=b).any(|yy| tmp[yy * w + x]);
+        }
+    }
+    // Samenhangende gebieden
+    let mut seen = vec![false; w * h];
+    let mut out = Vec::new();
+    let mut stack = Vec::new();
+    for start in 0..w * h {
+        if !mask[start] || seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        stack.push(start);
+        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+        let mut big = false;
+        while let Some(i) = stack.pop() {
+            let (x, y) = (i % w, i / w);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+            if x1 - x0 > max as usize * 2 || y1 - y0 > max as usize * 2 {
+                big = true; // blijf vullen (markeren), maar dit is geen icoon
+            }
+            let mut push = |j: usize| {
+                if mask[j] && !seen[j] {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            };
+            if x > 0 { push(i - 1); }
+            if x + 1 < w { push(i + 1); }
+            if y > 0 { push(i - w); }
+            if y + 1 < h { push(i + w); }
+        }
+        if big {
+            continue;
+        }
+        // Verdikking eraf halen
+        let (bx, by) = ((x0 + R).min(x1) as i32, (y0 + R).min(y1) as i32);
+        let (bw, bh) = ((x1 as i32 - R as i32) - bx + 1, (y1 as i32 - R as i32) - by + 1);
+        if bw < min || bh < min || bw > max || bh > max {
+            continue;
+        }
+        if bw.max(bh) as f32 / bw.min(bh).max(1) as f32 > 4.0 {
+            continue;
+        }
+        out.push((bx, by, bw, bh));
+    }
+    out
 }
 
 /// Rode cirkel met kruisje op (x, y).

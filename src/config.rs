@@ -207,12 +207,18 @@ pub struct Config {
     /// Screenshots permanent op schijf bewaren (anders alleen in het geheugen).
     pub save_screenshots: bool,
 
+    // --- Detectie ---
+    /// Naast Windows-elementen ook tekst (OCR) en iconen (beeldanalyse) op het scherm zoeken.
+    pub screen_ocr: bool,
+    /// Laat de gevonden vakken live over het scherm zien.
+    pub live_boxes: bool,
+
     /// Voor het automatisch bijwerken van oude instellingen (ontbreekt in oude bestanden -> 0).
     #[serde(default)]
     pub config_version: u32,
 }
 
-const CONFIG_VERSION: u32 = 2;
+const CONFIG_VERSION: u32 = 3;
 
 impl Default for Config {
     fn default() -> Self {
@@ -269,7 +275,7 @@ impl Default for Config {
             openai_voice: "alloy".into(),
             ai_click_words: "click on, klik op".into(),
             vision_provider: VisionProvider::Mistral,
-            mistral_vision_model: "mistral-medium-latest".into(),
+            mistral_vision_model: "mistral-large-latest".into(),
             openai_vision_model: "gpt-4.1".into(),
             claude_key: String::new(),
             claude_vision_model: "claude-sonnet-5-6".into(),
@@ -281,6 +287,8 @@ impl Default for Config {
             agent_confirm: true,
             agent_speak: true,
             save_screenshots: true,
+            screen_ocr: true,
+            live_boxes: false,
             config_version: CONFIG_VERSION,
         }
     }
@@ -331,6 +339,10 @@ impl Config {
             if self.ai_click_words.is_empty() {
                 self.ai_click_words = "click on, klik op".into();
             }
+        }
+        if self.config_version < 3 && self.mistral_vision_model == "mistral-medium-latest" {
+            // Getest: "large" kiest veel beter het juiste vak uit een lange lijst (11/11 tegen 7/11).
+            self.mistral_vision_model = "mistral-large-latest".into();
         }
         // Paden naar voorbeeldplaatjes uit de tijd dat de map nog SpraakTool/ScreenControl heette.
         for c in &mut self.commands {

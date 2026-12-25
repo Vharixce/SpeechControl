@@ -36,7 +36,10 @@ Select text in any program and press **Ctrl+Alt+J** (press again to stop). The v
 ## AI click and Agent (like OpenAI Skydive)
 - **Single click**: while dictating, say `click on …` / `klik op …` (e.g. "klik op de stuur knop bij VS Code"). The program takes a screenshot, finds the element, moves the mouse there and clicks, then takes a second screenshot to check that it worked (and retries once if not).
 - **Agent**: press **Ctrl+Alt+K** and speak a task, or say `hey computer …` while dictating. The AI looks at the screen, decides what to click, type or press, checks the result and repeats until the task is done (max steps configurable). Before sending, posting, buying or deleting it asks you to confirm. Press Ctrl+Alt+K again or *Stop agent* to stop it.
-- Clickable elements are read via Windows UI Automation (exact positions); a numbered-grid zoom is the fallback. Claude is the most reliable model for this; Mistral and OpenAI also work.
+- What can be clicked is found in three ways: elements Windows reports (UI Automation, exact names and positions; blue), text read with the built-in Windows OCR (yellow), and icons found with image analysis (magenta). The AI picks a numbered box.
+- If nothing matches, it **looks closer**: it finds the right area with a grid, zooms in, and searches that area again for small text and icons. A finer grid is the last fallback.
+- **Show the clickable boxes live on screen** (*Agent* tab): the same boxes drawn over the screen your mouse is on, refreshed about every second. You can click through them and they never appear in screenshots.
+- With Mistral, `mistral-large-latest` picks the right box much more often than `mistral-medium-latest` (11/11 vs 7/11 in tests). Claude and OpenAI also work.
 - Screenshots are sent to the AI provider you chose.
 
 ## History
