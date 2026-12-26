@@ -2,6 +2,19 @@
 
 Instructies voor coding agents die aan dit project werken (SpeechControl: Rust/egui Windows-app voor dicteren, voorlezen en spraakcommando's).
 
+## Bouw de .exe na elke taak opnieuw
+
+Sluit elke taak waarbij de code is veranderd af met `cargo build --release`, zodat
+`target/release/speechcontrol.exe` **altijd de nieuwste versie** is. Doe dit vóór de
+Engelse samenvatting en vermeld het buildresultaat daarin.
+
+- De build moet slagen (0 errors); vermeld eventuele warnings in de samenvatting.
+- Lukt het linken niet (LNK1104 "cannot open file ... .exe/.pdb")? Dan houdt Proton Drive
+  bestanden in `target/` vast (deze repo staat in een gesynchroniseerde map). Verwijder de
+  verouderde bestanden en probeer opnieuw:
+  `rm -f target/debug/build/speechcontrol/*/out/*.pdb target/debug/build/speechcontrol/*/out/*.exe`
+- Draai ook `cargo test` als er tests zijn; vermeld het resultaat in de samenvatting.
+
 ## Verplichte afsluiting van elke taak
 
 Zodra een prompt of taak volledig is afgerond, eindig je je antwoord **altijd** met een
