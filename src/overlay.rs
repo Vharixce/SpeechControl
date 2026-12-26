@@ -36,6 +36,25 @@ unsafe fn pump() {
     }
 }
 
+/// Grove vingerafdruk van een schermbeeld (128x72 helderheidssamples), om te zien of er iets veranderd is.
+/// Kleine veranderingen kunnen tussen de samples vallen; daarom ververst de overlay toch elke 3 s.
+fn frame_hash(img: &RgbaImage) -> u64 {
+    let (w, h) = (img.width().max(1) as usize, img.height().max(1) as usize);
+    let raw = img.as_raw();
+    let mut hash = 0xcbf29ce484222325u64; // FNV-1a
+    for gy in 0..72usize {
+        for gx in 0..128usize {
+            let x = (gx * w / 128).min(w - 1);
+            let y = (gy * h / 72).min(h - 1);
+            let i = (y * w + x) * 4;
+            let lum = (raw[i] as u64 + raw[i + 1] as u64 + raw[i + 2] as u64) / 3;
+            hash ^= lum;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    hash
+}
+
 unsafe fn run() {
     unsafe {
         let class = wide("SpeechControlOverlay");
@@ -68,6 +87,9 @@ unsafe fn run() {
             SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         }
         let mut shown = false;
+        // Vingerafdruk van het laatste beeld: is het scherm niet veranderd, dan blijven de vakken geldig
+        // en slaan we de dure detectie (UIA + OCR + iconen) en het tekenen over.
+        let mut last: Option<(u64, (i32, i32), u32, u32, Instant)> = None;
         loop {
             pump();
             if !ENABLED.load(Ordering::Relaxed) {
@@ -76,6 +98,7 @@ unsafe fn run() {
                     shown = false;
                     COUNT.store(0, Ordering::Relaxed);
                 }
+                last = None;
                 std::thread::sleep(Duration::from_millis(150));
                 continue;
             }
@@ -90,21 +113,28 @@ unsafe fn run() {
                 continue;
             };
             let origin = (m.x().unwrap_or(0), m.y().unwrap_or(0));
-            let els = detect::screen_elements(&img, origin, EXTRA.load(Ordering::Relaxed));
-            if !ENABLED.load(Ordering::Relaxed) {
-                continue;
+            let hash = frame_hash(&img);
+            let unchanged = last.is_some_and(|(h, o, w, hh, t)| {
+                h == hash && o == origin && w == img.width() && hh == img.height() && t.elapsed() < Duration::from_secs(3)
+            });
+            if !unchanged {
+                let els = detect::screen_elements(&img, origin, EXTRA.load(Ordering::Relaxed));
+                if !ENABLED.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let mut canvas = RgbaImage::new(img.width(), img.height());
+                for (i, e) in els.iter().enumerate() {
+                    let r = e.rect;
+                    vision::draw_box_ex(&mut canvas, r.0 - origin.0, r.1 - origin.1, r.2, r.3, i + 1, vision::source_color(e.source), 2, 2);
+                }
+                // 67% doorzichtig (was 0%): het alfakanaal van alles wat getekend is naar 33% (255 -> 84)
+                for p in canvas.pixels_mut() {
+                    p.0[3] = (p.0[3] as u16 * 33 / 100) as u8;
+                }
+                COUNT.store(els.len(), Ordering::Relaxed);
+                present(hwnd, &canvas, origin);
+                last = Some((hash, origin, img.width(), img.height(), Instant::now()));
             }
-            let mut canvas = RgbaImage::new(img.width(), img.height());
-            for (i, e) in els.iter().enumerate() {
-                let r = e.rect;
-                vision::draw_box_ex(&mut canvas, r.0 - origin.0, r.1 - origin.1, r.2, r.3, i + 1, vision::source_color(e.source), 2, 2);
-            }
-            // 67% doorzichtig (was 0%): het alfakanaal van alles wat getekend is naar 33% (255 -> 84)
-            for p in canvas.pixels_mut() {
-                p.0[3] = (p.0[3] as u16 * 33 / 100) as u8;
-            }
-            COUNT.store(els.len(), Ordering::Relaxed);
-            present(hwnd, &canvas, origin);
             if !shown {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 shown = true;
@@ -141,10 +171,15 @@ unsafe fn present(hwnd: windows_sys::Win32::Foundation::HWND, img: &RgbaImage, o
             ReleaseDC(std::ptr::null_mut(), screen);
             return;
         }
-        // RGBA -> voorvermenigvuldigd BGRA
+        // RGBA -> voorvermenigvuldigd BGRA. Eerst alles op nul (snelle memset), dan alleen de
+        // pixels die echt getekend zijn: die zijn maar een klein deel van het scherm.
         let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+        dst.fill(0);
         for (d, s) in dst.chunks_exact_mut(4).zip(img.as_raw().chunks_exact(4)) {
             let a = s[3] as u16;
+            if a == 0 {
+                continue;
+            }
             d[0] = (s[2] as u16 * a / 255) as u8;
             d[1] = (s[1] as u16 * a / 255) as u8;
             d[2] = (s[0] as u16 * a / 255) as u8;

@@ -58,8 +58,18 @@ fn read_json(mut resp: ureq::http::Response<ureq::Body>) -> Result<Value, String
 /// Transcribeer een WAV-bestand (16 kHz mono) met de ingestelde aanbieder.
 /// Weigert het model de ingestelde taal, dan wordt het zonder taal (automatisch) opnieuw geprobeerd.
 pub fn transcribe(cfg: &Config, wav: Vec<u8>) -> Result<String, String> {
+    // Eén mislukt verzoek mag geen spraak verloren laten gaan: bij een time-out, 429 of 5xx
+    // nog één keer proberen. Bij een taalfout (400/422 of "language" in de melding) zonder taal.
+    let retryable = |e: &str| {
+        let l = e.to_lowercase();
+        l.contains("http 429") || l.contains("http 5") || l.contains("connection failed")
+    };
     match transcribe_once(cfg, &wav, true) {
-        Err(e) if !cfg.language.trim().is_empty() && e.to_lowercase().contains("language") => {
+        Err(e) if retryable(&e) => transcribe_once(cfg, &wav, true),
+        Err(e)
+            if !cfg.language.trim().is_empty()
+                && (e.to_lowercase().contains("language") || e.contains("HTTP 400") || e.contains("HTTP 422")) =>
+        {
             transcribe_once(cfg, &wav, false)
         }
         r => r,
@@ -87,15 +97,16 @@ fn transcribe_once(cfg: &Config, wav: &[u8], with_language: bool) -> Result<Stri
     if with_language && !lang.is_empty() {
         field("language", lang);
     }
-    let words = cfg.context_list();
+    // Mistral krijgt de commandowoorden als context_bias; andere servers (Whisper) alleen de
+    // handmatige woorden in de prompt, anders raakt die volgestopt en gaat hij woorden verzinnen.
+    let words = if cfg.stt_provider == SttProvider::Mistral { cfg.stt_context() } else { cfg.context_list() };
     if !words.is_empty() {
-        match cfg.stt_provider {
-            SttProvider::Mistral => {
-                for w in &words {
-                    field("context_bias", w);
-                }
+        if cfg.stt_provider == SttProvider::Mistral {
+            for w in &words {
+                field("context_bias", w);
             }
-            _ => field("prompt", &words.join(", ")),
+        } else {
+            field("prompt", &words.join(", "));
         }
     }
     body.extend_from_slice(

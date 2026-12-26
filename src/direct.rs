@@ -276,6 +276,11 @@ pub fn counted_words(words: &[&str]) -> usize {
     }
     i += 1;
     let n = n.unwrap_or(1);
+    // "the 0 words": nul woorden aankondigen is onzin. Anders wordt de hele zin als aankondiging
+    // gezien, blijft er niets over om te typen en loopt de aanroeper uit de tokens (paniek).
+    if n == 0 {
+        return 0;
+    }
     if ["of", "van"].contains(&at(i)) && words.len() - i == n + 1 {
         i += 1;
     }
@@ -380,5 +385,8 @@ mod tests {
         assert_eq!(counted_words(&w("the word is out")), 0);
         assert_eq!(counted_words(&w("the two words he said were nice")), 0);
         assert_eq!(counted_words(&w("the words feet pictures")), 0);
+        // "0" is geen geldig aantal: anders blijft er niets over om te typen (paniek in plan.rs)
+        assert_eq!(counted_words(&w("the 0 words")), 0);
+        assert_eq!(counted_words(&w("the 0 word")), 0);
     }
 }

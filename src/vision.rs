@@ -142,10 +142,12 @@ pub fn find_blobs(img: &RgbaImage, min: i32, max: i32, thresh: f32) -> Vec<(i32,
     if w < 3 || h < 3 {
         return vec![];
     }
-    let g: Vec<f32> = img
-        .as_raw()
-        .chunks_exact(4)
-        .map(|p| 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32)
+    let g: Vec<f32> = (0..w * h)
+        .into_par_iter()
+        .map(|i| {
+            let p = &img.as_raw()[i * 4..i * 4 + 4];
+            0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32
+        })
         .collect();
     let mut edge = vec![false; w * h];
     edge.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
@@ -161,19 +163,20 @@ pub fn find_blobs(img: &RgbaImage, min: i32, max: i32, thresh: f32) -> Vec<(i32,
     // Verdikken (2 px) zodat de lijntjes van één icoon aan elkaar groeien
     const R: usize = 2;
     let mut tmp = vec![false; w * h];
-    for y in 0..h {
+    tmp.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        let base = y * w;
         for x in 0..w {
             let (a, b) = (x.saturating_sub(R), (x + R).min(w - 1));
-            tmp[y * w + x] = edge[y * w + a..=y * w + b].iter().any(|&e| e);
+            row[x] = edge[base + a..=base + b].iter().any(|&e| e);
         }
-    }
+    });
     let mut mask = vec![false; w * h];
-    for y in 0..h {
+    mask.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         let (a, b) = (y.saturating_sub(R), (y + R).min(h - 1));
         for x in 0..w {
-            mask[y * w + x] = (a..=b).any(|yy| tmp[yy * w + x]);
+            row[x] = (a..=b).any(|yy| tmp[yy * w + x]);
         }
-    }
+    });
     // Samenhangende gebieden
     let mut seen = vec![false; w * h];
     let mut out = Vec::new();

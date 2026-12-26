@@ -6,7 +6,7 @@
 //! 3. Is iets geen opdracht ("oh my god"), dan gebeurt er niets; het wordt zeker niet getypt.
 
 use crate::commands::{Carry, Kind, Piece, Trigger, alternatives, clean_before, clean_instruction, clean_literal, tokenize, triggers, words_at};
-use crate::config::Config;
+use crate::config::{Config, STOP_TYPING};
 use crate::direct::{self, How};
 use crate::{input, talk};
 use serde_json::Value;
@@ -14,9 +14,6 @@ use serde_json::Value;
 /// Schrijfwoorden die altijd werken, naast die uit de instellingen.
 const WRITE: &str = "write, type, schrijf, typ, schreib, schreibe, tippe, ecris, ecrivez, escribe, escriba, scrivi, escreve, escreva, digite, \
                      napisz, skriv, skriva, yaz, напиши, 書いて, 写";
-
-/// Zo zet je de schrijfmodus uit: die blijft aan staan tot je dit zegt.
-const STOP_TYPING: &str = "stop typing, stop met typen";
 
 /// Woorden aan het begin van een zinsdeel die niets veranderen aan de opdracht. Langste eerst.
 const FILLER: &[&[&str]] = &[
@@ -122,17 +119,56 @@ impl<'a> Ctx<'a> {
         self.write.iter().filter(|w| words_at(&self.tok, i, w)).map(|w| w.len()).max()
     }
 
-    /// Staat "stop typing" op woord `i` en eindigt de zin daar de claus (einde, leesteken of voegwoord erna)?
+    /// Staat "stop typing" op woord `i` aan een clausgrens en eindigt de zin daar de claus?
     fn stop_typing_at(&self, i: usize) -> Option<usize> {
-        self.stop_typing.iter().find(|w| self.phrase_ends_clause(i, w)).map(|w| w.len())
+        self.stop_typing.iter().find(|w| self.clausedge(i) && self.phrase_ends_clause(i, w)).map(|w| w.len())
     }
 
-    /// Staat de zin op woord `i` en eindigt die daar de claus (einde van de tekst, leesteken of voegwoord erna)?
+    /// Is woord `i` een los vulwoord ("please", "okay", "nu" …)?
+    fn is_filler_word(&self, i: usize) -> bool {
+        FILLER.iter().any(|f| f.len() == 1 && self.is(i, f))
+    }
+
+    /// Schuift over volgenda vulwoorden heen ("stop typing please" → na "please").
+    fn skip_trailing_filler(&self, mut e: usize) -> usize {
+        while e < self.tok.len() && self.is_filler_word(e) {
+            e += 1;
+        }
+        e
+    }
+
+    /// Staat de zin op woord `i` en eindigt die daar de claus (einde van de tekst, leesteken of
+    /// voegwoord erna; volgenda vulwoorden tellen niet mee)?
     fn phrase_ends_clause(&self, i: usize, w: &[String]) -> bool {
         words_at(&self.tok, i, w) && {
-            let e = i + w.len();
+            let e = self.skip_trailing_filler(i + w.len());
             e == self.tok.len() || self.punct(e) != Edge::None || self.joins(e)
         }
+    }
+
+    /// Begint er een nieuwe claus voor woord `i`: een leesteken ervoor, of alleen vulwoorden en
+    /// voegwoorden sinds het begin of sinds een leesteken ("Hello. Okay command …").
+    fn clausedge(&self, i: usize) -> bool {
+        if self.punct(i) != Edge::None {
+            return true;
+        }
+        let mut k = i;
+        while k > 0 {
+            if self.punct(k) != Edge::None {
+                return true;
+            }
+            if self.joins(k - 1) || self.is_filler_word(k - 1) {
+                k -= 1;
+            } else if let Some(f) = FILLER
+                .iter()
+                .find(|f| f.len() > 1 && k >= f.len() && f.iter().zip(&self.tok[k - f.len()..k]).all(|(w, t)| *w == t.2))
+            {
+                k -= f.len();
+            } else {
+                return false;
+            }
+        }
+        true
     }
 
     /// Einde van het zinsdeel dat bij woord `i` begint.
@@ -148,7 +184,10 @@ impl<'a> Ctx<'a> {
     /// `lit`: we zitten in getypte tekst, dan moet het duidelijker zijn dat er weer een opdracht begint.
     fn clause(&self, i: usize, lit: bool) -> Option<(Piece, usize)> {
         let edge = self.edge(i);
-        let ends = |e: usize| e == self.tok.len() || self.punct(e) != Edge::None || self.joins(e);
+        let ends = |e: usize| {
+            let e = self.skip_trailing_filler(e);
+            e == self.tok.len() || self.punct(e) != Edge::None || self.joins(e)
+        };
         // Eigen woorden en macro's: alleen als ze het hele zinsdeel zijn
         if !lit || edge >= Edge::Comma {
             for (w, k) in &self.trig {
@@ -174,6 +213,17 @@ impl<'a> Ctx<'a> {
         }
         let custom = self.trig.iter().find(|(w, k)| matches!(k, Kind::AiPrefix) && words_at(&self.tok, i, w));
         let (how, n) = direct::click(&words).or_else(|| custom.map(|(w, _)| (How::Left, w.len())))?;
+        // "click here" = klik op de plek waar de muis staat. "click here to continue" is geen
+        // duidelijke opdracht: dan beoordeelt de AI de zin, in plaats van te zoeken naar een knop "here".
+        let t0 = i + n;
+        if let Some(t) = self.tok.get(t0) {
+            if ["here", "there", "hier", "daar"].contains(&t.2.as_str()) {
+                if t0 + 1 >= end {
+                    return Some((Piece::ClickHere(how), end));
+                }
+                return None;
+            }
+        }
         if i + n >= end {
             let on = self.is(end - 1, &["on", "op"]);
             return (!on).then_some((Piece::ClickHere(how), end));
@@ -193,7 +243,7 @@ impl<'a> Ctx<'a> {
             }
             if let Some(mut n) = self.write_at(i) {
                 // "en schrijf dan hallo": "dan" hoort niet bij de tekst
-                if i > 0 && self.is(i + n, INSIDE) && i + n + 1 < self.tok.len() {
+                if self.is(i + n, INSIDE) && i + n + 1 < self.tok.len() {
                     n += 1;
                 }
                 let (p, c) = self.literal(i + n);
@@ -207,7 +257,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// Letterlijke tekst vanaf woord `i`. Een opdracht aan het eind ("..., and then press enter") hoort er niet bij.
-    /// De schrijfmodus blijft daarna aan staan, tot "stop typing".
+    /// De schrijfmodus blijft daarna aan staan; "stop typing" splitst parse() hiervoor af.
     fn literal(&self, i: usize) -> (Vec<Piece>, Carry) {
         let n = self.tok.len();
         if i >= n {
@@ -215,20 +265,9 @@ impl<'a> Ctx<'a> {
         }
         let mut stop = n;
         let mut after = (vec![], Carry::None);
-        let mut stopped_typing = false;
         for j in i + 1..n {
             if self.edge(j) == Edge::None || self.joins(j) || self.skip_filler(j) != j || self.write_at(j).is_some() {
                 continue;
-            }
-            // "stop typing" midden in de tekst: de tekst stopt hier en de schrijfmodus gaat uit.
-            if let Some(m) = self.stop_typing_at(j) {
-                stopped_typing = true;
-                stop = j;
-                while self.joins(stop - 1) && stop - 1 > i {
-                    stop -= 1;
-                }
-                after = self.sequence(j + m, false).unwrap_or((vec![], Carry::None));
-                break;
             }
             if let Some(r) = self.sequence(j, true) {
                 stop = j;
@@ -245,37 +284,62 @@ impl<'a> Ctx<'a> {
         let raw = &self.text[from..if stop < n { self.tok[stop].0 } else { self.text.len() }];
         let mut out = vec![Piece::Text(without_period(clean_literal(raw)))];
         out.extend(after.0);
-        // Blijf in de schrijfmodus tot "stop typing"; een eigen vervolg (bijv. een nieuw schrijfwoord) gaat voor.
-        let carry = if stopped_typing || after.1 != Carry::None { after.1 } else { Carry::Write };
+        // Blijf in de schrijfmodus; een eigen vervolg (bijv. een nieuw schrijfwoord) gaat voor.
+        let carry = if after.1 != Carry::None { after.1 } else { Carry::Write };
         (out, carry)
     }
 }
 
 /// Ontleed een stuk herkende tekst. `writing`: tekst die net (hooguit een paar tellen geleden) gedicteerd is.
 pub fn parse(text: &str, cfg: &Config, carry: Carry, writing: Option<&str>, ask: &mut Ask) -> (Vec<Piece>, Carry) {
-    // Opsplitsen bij het commandowoord; dat telt alleen aan het begin of na een leesteken
+    // Opsplitsen bij het commandowoord, "stop typing" en (in de schrijfmodus) het stopwoord.
     let whole = Ctx::new(text, cfg);
     let cmd = alternatives(&cfg.command_words);
+    let stop_word = alternatives(&cfg.stop_word);
     let mut segs: Vec<(Carry, usize, usize)> = Vec::new();
     let (mut kind, mut start, mut i) = (carry, 0, 0);
+    // Staat er al een schrijfwoord in deze tekst (of is de schrijfmodus aan)? Dan is een
+    // commandowoord waarschijnlijk een woord in de gedicteerde tekst; de AI beoordeelt het
+    // dan zelf in plaats van het geforceerd als opdracht te behandelen.
+    let mut seen_write = kind == Carry::Write;
     while i < whole.tok.len() {
-        let edge = whole.punct(i) != Edge::None || (segs.is_empty() && start == 0 && whole.skip_filler(0) == i);
-        let n = cmd.iter().filter(|w| edge && words_at(&whole.tok, i, w)).map(|w| w.len()).max();
-        match n {
-            Some(n) => {
-                segs.push((kind, start, whole.tok[i].0));
-                (kind, start) = (Carry::Command, whole.tok[i + n - 1].1);
-                i += n;
+        if whole.clausedge(i) && whole.write_at(i).is_some() {
+            seen_write = true;
+        }
+        let n = cmd.iter().filter(|w| whole.clausedge(i) && words_at(&whole.tok, i, w)).map(|w| w.len()).max();
+        let st = whole.stop_typing_at(i);
+        let sw = if kind == Carry::Write {
+            stop_word.iter().filter(|w| whole.clausedge(i) && whole.phrase_ends_clause(i, w)).map(|w| w.len()).max()
+        } else {
+            None
+        };
+        if let Some(n) = n {
+            segs.push((kind, start, whole.tok[i].0));
+            (kind, start) = (if seen_write { Carry::None } else { Carry::Command }, whole.tok[i + n - 1].1);
+            i += n;
+        } else if let Some(n) = st {
+            // "stop typing": de zin zelf wordt niet getypt; wat erna komt is weer gewone spraak.
+            segs.push((kind, start, whole.tok[i].0));
+            let mut after = i + n;
+            while after < whole.tok.len() && whole.is_filler_word(after) {
+                after += 1;
             }
-            None => i += 1,
+            let from = if after < whole.tok.len() { whole.tok[after].0 } else { text.len() };
+            (kind, start) = (Carry::None, from);
+            i = after;
+        } else if let Some(n) = sw {
+            // Het stopwoord werkt ook in de schrijfmodus; de zin blijft staan en wordt als opdracht gelezen.
+            segs.push((kind, start, whole.tok[i].0));
+            (kind, start) = (Carry::Command, whole.tok[i].0);
+            i += n;
+        } else {
+            i += 1;
         }
     }
     segs.push((kind, start, text.len()));
 
     let mut out = Vec::new();
     let mut next = Carry::None;
-    // Het stopwoord moet ook in de schrijfmodus werken, anders zit je erin gevangen.
-    let stop_word = alternatives(&cfg.stop_word);
     for (k, s, e) in segs {
         let part = text[s..e].trim_start_matches(|c: char| " ,;:-–.!?".contains(c)).trim_end();
         if tokenize(part).is_empty() {
@@ -283,26 +347,18 @@ pub fn parse(text: &str, cfg: &Config, carry: Carry, writing: Option<&str>, ask:
             continue;
         }
         if k == Carry::Write {
+            // Een duidelijk lokaal commando (toets, send, scroll, macro) wordt uitgevoerd en de
+            // schrijfmodus blijft aan; AI-klicken, taken en gewone tekst blijven letterlijke tekst.
             let c = Ctx::new(part, cfg);
             let i = c.skip_filler(0);
-            // "stop typing" aan het begin: de schrijfmodus uit; wat erna komt is weer gewone spraak.
-            if let Some(n) = c.stop_typing_at(i) {
-                let rest = part[c.tok[i + n - 1].1..].trim();
-                if tokenize(rest).is_empty() {
-                    next = Carry::None;
+            if let Some((p, _)) = c.sequence(i, true) {
+                let safe = !p.is_empty()
+                    && p.iter().all(|x| matches!(x, Piece::Keys(_) | Piece::Send | Piece::Stop | Piece::Scroll(_) | Piece::Command(_)));
+                if safe {
+                    out.extend(p);
+                    next = Carry::Write;
                     continue;
                 }
-                let (p, c2) = segment(rest, cfg, false, writing, ask);
-                out.extend(p);
-                next = c2;
-                continue;
-            }
-            // Het stopwoord ("stop speech control") werkt ook midden in de schrijfmodus.
-            if stop_word.iter().any(|w| c.phrase_ends_clause(i, w)) {
-                let (p, c2) = segment(part, cfg, false, writing, ask);
-                out.extend(p);
-                next = c2;
-                continue;
             }
         }
         let (p, c) = if k == Carry::Write { write_all(part, cfg) } else { segment(part, cfg, k == Carry::Command, writing, ask) };
@@ -359,7 +415,7 @@ fn segment(part: &str, cfg: &Config, forced: bool, writing: Option<&str>, ask: &
     let agent = |t: String| if cfg.unknown_command_to_agent { Piece::Agent(t) } else { Piece::Unknown(t) };
     let plan = ask(&prompt(head, cfg, forced, writing)).and_then(|a| read_plan(&a, head, cfg, writing.is_some()));
     let pieces = match plan {
-        None => [vec![Piece::Unknown(what)], tail.into_iter().filter(|p| *p == Piece::Stop).collect()].concat(),
+        None => [vec![Piece::Unknown(what)], tail].concat(),
         Some(p) if p.is_empty() && tail.is_empty() => vec![if forced { agent(what) } else { Piece::Ignored(part.into()) }],
         Some(mut p) => {
             p.extend(tail);
@@ -543,8 +599,12 @@ pub fn read_plan(answer: &str, said: &str, cfg: &Config, writing: bool) -> Optio
             }
             "send" => Piece::Send,
             "own" => {
-                let i = s.get("n").and_then(|n| n.as_u64()).and_then(|n| (n as usize).checked_sub(1))?;
-                cfg.commands.get(i).filter(|c| c.enabled)?;
+                // Een ongeldig of uitgeschakeld macro-nummer slaat alleen deze stap over;
+                // anders vervalt het hele plan door één foutieve index
+                let Some(i) = s.get("n").and_then(|n| n.as_u64()).and_then(|n| (n as usize).checked_sub(1)) else { continue };
+                if !cfg.commands.get(i).is_some_and(|c| c.enabled) {
+                    continue;
+                }
                 Piece::Command(i)
             }
             "cancel" => Piece::Agent("stop".into()),
@@ -658,6 +718,26 @@ mod tests {
     }
 
     #[test]
+    fn click_here_is_at_the_mouse() {
+        // "click here" betekent: klik waar de muis staat, niet zoeken naar een knop "here"
+        assert_eq!(local("Click here."), vec![Piece::ClickHere(How::Left)]);
+        assert_eq!(local("Right click here."), vec![Piece::ClickHere(How::Right)]);
+        assert_eq!(local("Klik hier."), vec![Piece::ClickHere(How::Left)]);
+        // Maar "click here to continue" is geen duidelijke opdracht: de AI beoordeelt de zin
+        assert!(needs_ai("Click here to continue."));
+    }
+
+    #[test]
+    fn zero_words_do_not_panic() {
+        // Regressie: "the 0 words" liet counted_words de hele zin consumeren, waardoor literal()
+        // buiten de tokens indexeerde (paniek). Nu gewoon tekst.
+        let pieces = local("Write the 0 words.");
+        assert!(matches!(pieces.as_slice(), [Piece::Text(_)]), "{pieces:?}");
+        let pieces = parse("the 0 words", &cfg(), Carry::Write, None, &mut |_| None).0;
+        assert!(matches!(pieces.as_slice(), [Piece::Text(_)]), "{pieces:?}");
+    }
+
+    #[test]
     fn never_types_without_write_word() {
         assert!(matches!(local("Okay.")[..], [Piece::Ignored(_)]));
         for s in ["Oh my God.", "Open Discord.", "Feed pigs.", "Remove all the text.", "Remove all the text. Write feet pictures."] {
@@ -733,6 +813,9 @@ mod tests {
         assert_eq!((p, carry), (vec![t("hello")], Carry::Write));
         let (p, carry) = parse("How are you.", &cfg(), carry, None, &mut no);
         assert_eq!((p, carry), (vec![t("How are you")], Carry::Write));
+        // Een duidelijk lokaal commando wordt uitgevoerd; de schrijfmodus blijft aan.
+        let (p, carry) = parse("Press enter.", &cfg(), carry, None, &mut no);
+        assert_eq!((p, carry), (vec![k("enter")], Carry::Write));
         // "stop typing" zet de modus uit, zonder iets te typen.
         let (p, carry) = parse("Stop typing.", &cfg(), carry, None, &mut no);
         assert_eq!((p, carry), (vec![], Carry::None));
@@ -745,6 +828,16 @@ mod tests {
         // "stop typing" midden in één stuk tekst.
         let (p, carry) = parse("Type hello. Stop typing.", &cfg(), Carry::None, None, &mut no);
         assert_eq!((p, carry), (vec![t("hello")], Carry::None));
+        // Met een vulwoord erachter werkt "stop typing" ook.
+        let (_, carry) = parse("Type hello.", &cfg(), Carry::None, None, &mut no);
+        let (p, carry) = parse("Stop typing please.", &cfg(), carry, None, &mut no);
+        assert_eq!((p, carry), (vec![], Carry::None));
+        // Een commandowoord in gedicteerde tekst is geen geforceerde opdracht meer:
+        // de AI beoordeelt de rest zelf (hier: gewone tekst, dus niets uitgevoerd).
+        let mut ai = |_: &str| Some(r#"{"steps":[]}"#.to_string());
+        let (p, carry) = parse("Type hello. Command performance was great.", &cfg(), Carry::None, None, &mut ai);
+        assert_eq!(p, vec![t("hello"), Piece::Ignored("performance was great.".into())]);
+        assert_eq!(carry, Carry::None);
     }
 
     #[test]

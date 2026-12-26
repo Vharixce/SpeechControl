@@ -268,6 +268,8 @@ struct Session {
     silence_ms: u32,
     had_voice: bool,
     last_voice: Instant,
+    /// Laatste keer dat de VU-meter in de UI ververst is (max ~10x/s, anders rebuildt de hele UI ~50x/s).
+    meter_drawn: Instant,
     rt_tx: Option<Sender<RtAudio>>,
     rt_buf: Vec<f32>,
 }
@@ -304,6 +306,10 @@ fn engine_thread(
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
+        // Niets te doen deze ronde (geen opdracht, geen opname): dan is een Config-clone niet nodig
+        if cmd.is_none() && session.is_none() {
+            continue;
+        }
         let cfg = shared.cfg.read().unwrap().clone();
         match cmd {
             Some(Cmd::Toggle) => {
@@ -502,6 +508,7 @@ fn begin(
         silence_ms: 0,
         had_voice: false,
         last_voice: Instant::now(),
+        meter_drawn: Instant::now(),
         rt_tx,
         rt_buf: Vec::new(),
     })
@@ -549,7 +556,14 @@ fn process_audio(shared: &Shared, cfg: &Config, s: &mut Session, out_tx: &Sender
             s.silence_ms = s.silence_ms.saturating_add(30);
         }
         match s.mode {
-            Mode::Batch => s.all.extend_from_slice(frame),
+            Mode::Batch => {
+                s.all.extend_from_slice(frame);
+                // Begrens het geheugen bij heel lange opnames (f32-samples: ~230 MB per uur)
+                if s.all.len() > SAMPLE_RATE as usize * 60 * 60 {
+                    shared.log("Stopped: recording reached the 60-minute limit (After recording mode)".into());
+                    return true;
+                }
+            }
             Mode::LivePause => {
                 s.seg.extend_from_slice(frame);
                 if voice {
@@ -563,9 +577,20 @@ fn process_audio(shared: &Shared, cfg: &Config, s: &mut Session, out_tx: &Sender
                     // Alleen stilte: bewaar de laatste 0,3 s als aanloop
                     let keep = s.seg.len() - sr * 3 / 10;
                     s.seg.drain(..keep);
-                } else if (s.seg_voice_frames >= 6 && s.silence_ms >= cfg.pause_ms) || s.seg.len() > sr * 28 {
+                } else if s.silence_ms >= cfg.pause_ms && s.seg_voice_frames > 0 {
+                    // Pauze na spraak: het stuk is af. Hele korte stukjes (< 3 frames) zijn
+                    // waarschijnlijk ruis; die gooien we weg in plaats van ze eindeloos te bewaren.
                     let seg = std::mem::take(&mut s.seg);
-                    if s.seg_voice_frames >= 6 {
+                    if s.seg_voice_frames >= 3 {
+                        send_wav(shared, out_tx, s.id, s.agent, &seg, (s.seg_start, s.last_voice));
+                    } else {
+                        shared.log("Short utterance dropped (too quiet or too short)".into());
+                    }
+                    s.seg_voice_frames = 0;
+                } else if s.seg.len() > sr * 28 && !voice {
+                    // Te lang stuk: alleen op een stilteframe afkappen, nooit midden in een woord.
+                    let seg = std::mem::take(&mut s.seg);
+                    if s.seg_voice_frames >= 3 {
                         send_wav(shared, out_tx, s.id, s.agent, &seg, (s.seg_start, s.last_voice));
                     }
                     s.seg_voice_frames = 0;
@@ -584,8 +609,14 @@ fn process_audio(shared: &Shared, cfg: &Config, s: &mut Session, out_tx: &Sender
     }
     s.frame_buf.drain(..pos);
     shared.level.store(peak.to_bits(), Ordering::Relaxed);
-    shared.repaint();
-    cfg.auto_stop_silence_s > 0.0 && s.had_voice && s.last_voice.elapsed().as_secs_f32() > cfg.auto_stop_silence_s
+    // Max ~10x per seconde verversen voor de VU-meter; de 80 ms-timer in de UI houdt hem ook bij.
+    if s.meter_drawn.elapsed() >= Duration::from_millis(100) {
+        s.meter_drawn = Instant::now();
+        shared.repaint();
+    }
+    // Alleen in de live-standen automatisch stoppen: bij "after recording" is pauzeren juist de bedoeling.
+    s.mode != Mode::Batch
+        && cfg.auto_stop_silence_s > 0.0 && s.had_voice && s.last_voice.elapsed().as_secs_f32() > cfg.auto_stop_silence_s
 }
 
 fn stop_session(shared: &Shared, cfg: &Config, s: Option<Session>, out_tx: &Sender<OutJob>, keep: bool) {
@@ -595,6 +626,15 @@ fn stop_session(shared: &Shared, cfg: &Config, s: Option<Session>, out_tx: &Send
     let rest = s.rec.drain();
     s.frame_buf.extend_from_slice(&rest);
     let tail = std::mem::take(&mut s.frame_buf);
+    // De staart door dezelfde VAD halen, anders telt korte spraak op het eind niet mee
+    // (bij push-to-talk valt een kort woord vaak volledig in deze staart).
+    for chunk in tail.chunks(FRAME) {
+        if audio::rms(chunk) > cfg.vad_threshold {
+            s.had_voice = true;
+            s.seg_voice_frames += 1;
+            s.last_voice = Instant::now();
+        }
+    }
     drop(s.rec);
     shared.recording.store(false, Ordering::SeqCst);
     shared.level.store(0f32.to_bits(), Ordering::Relaxed);
@@ -665,6 +705,11 @@ fn output_worker(shared: Arc<Shared>, rx: Receiver<OutJob>, cmd_tx: Sender<Cmd>)
         shared.repaint();
         let Some(text) = text else { continue };
         if text.trim().is_empty() {
+            continue;
+        }
+        if job.session < last_session {
+            // Te late tekst van een eerdere opname (bijv. een realtime-delta na "End"): niet meer
+            // typen en vooral niet de staat van de huidige opname resetten
             continue;
         }
         if job.agent {

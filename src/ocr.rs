@@ -37,23 +37,28 @@ pub fn recognize(img: &RgbaImage) -> Result<Vec<TextBox>, String> {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let max = OcrEngine::MaxImageDimension().unwrap_or(4096).max(256);
-    let (img, scale) = if img.width() > max || img.height() > max {
+    let small;
+    let (img, scale): (&RgbaImage, f32) = if img.width() > max || img.height() > max {
         let s = (img.width().max(img.height()) as f32 / max as f32).max(1.0);
-        let r = imageops::resize(
+        small = imageops::resize(
             img,
             (img.width() as f32 / s) as u32,
             (img.height() as f32 / s) as u32,
             imageops::FilterType::Triangle,
         );
-        (r, s)
+        (&small, s)
     } else {
-        (img.clone(), 1.0)
+        (img, 1.0)
     };
     let (w, h) = (img.width(), img.height());
-    let mut bgra = img.into_raw();
-    for p in bgra.chunks_exact_mut(4) {
-        p.swap(0, 2);
-        p[3] = 255;
+    // RGBA -> BGRA in één pass rechtstreeks uit het beeld (geen kloon van het hele beeld meer)
+    let src = img.as_raw();
+    let mut bgra = Vec::with_capacity(src.len());
+    for p in src.chunks_exact(4) {
+        bgra.push(p[2]);
+        bgra.push(p[1]);
+        bgra.push(p[0]);
+        bgra.push(255);
     }
     let ocr = |e: windows::core::Error| format!("OCR: {e}");
     let writer = DataWriter::new().map_err(ocr)?;

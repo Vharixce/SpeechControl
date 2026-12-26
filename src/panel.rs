@@ -6,7 +6,7 @@ use crate::engine::{Shared, State, Status};
 use crate::{talk, win};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -278,11 +278,23 @@ unsafe fn paint(dc: HDC, w: i32, h: i32) {
         };
         let left = px(16, scale);
         if look.small {
-            text(&s.head, RECT { left, top: 0, right: w - px(8, scale), bottom: h }, 13, 600, accent(s.state), DT_SINGLELINE | DT_VCENTER);
+            text(&s.head, RECT { left, top: 0, right: w - px(8, scale), bottom: h }, 13, 600, accent(s.state), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
             return;
         }
+        // Meet de detailtekst zodat de kop niet onder de (rechts uitgelijnde) detailtekst loopt
+        let measure = |t: &str, size: i32, weight: i32| -> i32 {
+            let f = font(size, weight, scale);
+            let old = SelectObject(dc, f);
+            let mut sz: SIZE = std::mem::zeroed();
+            let wt = wide(t);
+            GetTextExtentPoint32W(dc, wt.as_ptr(), (wt.len() - 1) as i32, &mut sz);
+            SelectObject(dc, old);
+            DeleteObject(f);
+            sz.cx
+        };
         let head = RECT { left, top: 0, right: w - left, bottom: px(40, scale) };
-        text(&s.head, head, 17, 700, accent(s.state), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        let detail_w = if s.detail.is_empty() { 0 } else { measure(&s.detail, 13, 400) + px(12, scale) };
+        text(&s.head, RECT { right: (head.right - detail_w).max(left + px(40, scale)), ..head }, 17, 700, accent(s.state), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         text(&s.detail, head, 13, 400, rgb(160, 163, 175), DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
         if matches!(s.state, State::Busy | State::Thinking) {
             // Heen en weer lopend balkje: hij is echt nog bezig

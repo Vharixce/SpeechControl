@@ -13,7 +13,7 @@ use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -47,6 +47,9 @@ pub struct App {
     show_keys: bool,
     models: Slot<Vec<String>>,
     voices: Slot<Vec<VoiceInfo>>,
+    /// True terwijl een fetch loopt; onderscheidt "ladend" van "leeg resultaat" (anders blijft de spinner draaien).
+    models_loading: Arc<AtomicBool>,
+    voices_loading: Arc<AtomicBool>,
     pick_pos: Option<(Instant, usize, usize)>,
     textures: HashMap<String, Option<egui::TextureHandle>>,
     on_top_applied: bool,
@@ -106,6 +109,8 @@ impl App {
             show_keys: false,
             models: Arc::new(Mutex::new(None)),
             voices: Arc::new(Mutex::new(None)),
+            models_loading: Arc::new(AtomicBool::new(false)),
+            voices_loading: Arc::new(AtomicBool::new(false)),
             pick_pos: None,
             textures: HashMap::new(),
             on_top_applied: false,
@@ -239,12 +244,18 @@ impl App {
                 }
             } else {
                 let s = self.shared.status.lock().unwrap().clone();
-                ui.label(RichText::new(s).weak());
+                // Niet dubbel tonen met de klaar-melding die ai_status hieronder al laat zien
+                let dup = self.shared.finished.lock().unwrap().as_ref().is_some_and(|(t, m)| {
+                    t.elapsed() < std::time::Duration::from_secs(12) && m == &s
+                });
+                if !dup && !s.is_empty() {
+                    ui.label(RichText::new(s).weak());
+                }
             }
         });
         self.ai_status(ui);
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Dictate, "Dictation");
             ui.selectable_value(&mut self.tab, Tab::Speak, "Read aloud");
             ui.selectable_value(&mut self.tab, Tab::Commands, "Commands");
@@ -311,9 +322,9 @@ impl App {
     fn tab_dictate(&mut self, ui: &mut egui::Ui) {
         let c = &mut self.cfg;
         ui.heading("Transcription mode");
-        ui.radio_value(&mut c.mode, Mode::Batch, "After recording (most accurate): record first, type everything when you stop");
-        ui.radio_value(&mut c.mode, Mode::LivePause, "Live per pause: each part is typed as soon as you pause");
-        ui.radio_value(&mut c.mode, Mode::Realtime, "Live realtime (Mistral only): text appears while you speak");
+        ui.radio_value(&mut c.mode, Mode::Batch, "After recording (most accurate) — type all at once when you stop");
+        ui.radio_value(&mut c.mode, Mode::LivePause, "Live per pause — each part is typed when you pause");
+        ui.radio_value(&mut c.mode, Mode::Realtime, "Live realtime (Mistral only) — text appears while you speak");
         if c.mode == Mode::Realtime && c.stt_provider != SttProvider::Mistral {
             ui.colored_label(Color32::YELLOW, "Realtime only works with Mistral (it uses your Mistral key).");
         }
@@ -325,22 +336,7 @@ impl App {
                 ui.label(RichText::new("e.g. en or nl; empty = detect automatically").weak());
             });
             ui.end_row();
-            ui.label("Hotkey behaviour");
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut c.push_to_talk, false, "Press = start/stop");
-                ui.radio_value(&mut c.push_to_talk, true, "Hold to talk");
-            });
-            ui.end_row();
-            ui.label("Stop automatically");
-            ui.add(egui::Slider::new(&mut c.auto_stop_silence_s, 0.0..=15.0).suffix(" s of silence").step_by(0.5))
-                .on_hover_text("0 = off");
-            ui.end_row();
-            if c.mode == Mode::LivePause {
-                ui.label("Pause before new part");
-                ui.add(egui::Slider::new(&mut c.pause_ms, 300..=3000).suffix(" ms"));
-                ui.end_row();
-            }
-            ui.label("Put text");
+            ui.label("Where text goes");
             ui.vertical(|ui| {
                 ui.radio_value(
                     &mut c.insert_target,
@@ -350,66 +346,114 @@ impl App {
                 ui.radio_value(&mut c.insert_target, InsertTarget::LastWindow, "Where the text cursor already is");
             });
             ui.end_row();
-            ui.label("Insert by");
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut c.insert_method, InsertMethod::Type, "Typing");
-                ui.radio_value(&mut c.insert_method, InsertMethod::Paste, "Pasting (clipboard)");
-                ui.checkbox(&mut c.trailing_space, "add space after");
-            });
-            ui.end_row();
-            ui.label("Send word");
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut c.send_word).desired_width(120.0));
-                ui.label("presses");
-                ui.add(egui::TextEdit::singleline(&mut c.send_keys).desired_width(90.0));
-            });
-            ui.end_row();
-            ui.label("Stop word");
-            ui.add(egui::TextEdit::singleline(&mut c.stop_word).desired_width(160.0));
-            ui.end_row();
-            ui.label("Other speech");
-            ui.vertical(|ui| {
-                ui.radio_value(
-                    &mut c.command_detection,
-                    CommandDetection::Commands,
-                    "Everything is a command, only what you say after the write word is typed (recommended)",
-                );
-                ui.radio_value(
-                    &mut c.command_detection,
-                    CommandDetection::Explicit,
-                    "Always text (commands only after the command word)",
-                );
-                ui.radio_value(
-                    &mut c.command_detection,
-                    CommandDetection::Phrases,
-                    "Text, but recognise command phrases anywhere",
-                );
-                ui.radio_value(
-                    &mut c.command_detection,
-                    CommandDetection::Ai,
-                    "Text, and AI decides if a command phrase was meant as a command",
-                );
-            });
-            ui.end_row();
-            ui.label("");
-            ui.checkbox(&mut c.unknown_command_to_agent, "Unknown command → let the agent do it");
-            ui.end_row();
         });
-        ui.label(
-            RichText::new(if c.command_detection == CommandDetection::Commands {
-                "To type something, say \"type\" first: \"type see you soon\" types \"see you soon\" – everything after \
-                 \"type\" is typed literally, and typing stays on until you say \"stop typing\". Without \"type\", what you \
-                 say is treated as a command and never typed: just say what you want, like \"press enter\", \"scroll down\", \
-                 \"open Discord\" or \"select everything and remove it\". \"type see you soon and then press enter\" types the \
-                 words and presses Enter."
-            } else {
-                "Say e.g. \"command send\" to run a command, or \"type see you tomorrow\" to type the words \
-                 literally. The command / write word only counts at the start or after a punctuation mark, so \
-                 \"the command line\" stays text. \"Press enter\" as a separate phrase is always the key. Several words: \
-                 separate them with commas."
-            })
-            .weak(),
-        );
+        let write = first_alt(&c.write_words);
+        let command = first_alt(&c.command_words);
+        let stop_typing = first_alt(config::STOP_TYPING);
+        let hint = if c.command_detection == CommandDetection::Commands {
+            format!("Say \"{write} …\" to type text literally; everything else is a command. Typing stays on until you say \"{stop_typing}\".")
+        } else {
+            format!("Say \"{command} …\" for a command, or \"{write} …\" to type text literally.")
+        };
+        ui.label(RichText::new(hint).weak());
+        egui::CollapsingHeader::new("Advanced").default_open(false).show(ui, |ui| {
+            egui::Grid::new("dictadv").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("Hotkey behaviour");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut c.push_to_talk, false, "Press = start/stop");
+                    ui.radio_value(&mut c.push_to_talk, true, "Hold to talk");
+                });
+                ui.end_row();
+                if c.mode != Mode::Batch {
+                    ui.label("Stop automatically");
+                    ui.add(egui::Slider::new(&mut c.auto_stop_silence_s, 0.0..=15.0).suffix(" s of silence").step_by(0.5))
+                        .on_hover_text("0 = off; only in the live modes, not in After recording");
+                    ui.end_row();
+                }
+                if c.mode == Mode::LivePause {
+                    ui.label("Pause before new part");
+                    ui.add(egui::Slider::new(&mut c.pause_ms, 300..=3000).suffix(" ms"));
+                    ui.end_row();
+                }
+                ui.label("How text is entered");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut c.insert_method, InsertMethod::Type, "Typing");
+                    ui.radio_value(&mut c.insert_method, InsertMethod::Paste, "Pasting (clipboard)");
+                    ui.checkbox(&mut c.trailing_space, "add space after");
+                });
+                ui.end_row();
+                ui.label("Write word");
+                ui.add(egui::TextEdit::singleline(&mut c.write_words).desired_width(160.0))
+                    .on_hover_text("After this word everything is typed literally (comma = alternatives)");
+                ui.end_row();
+                ui.label("Command word");
+                ui.add(egui::TextEdit::singleline(&mut c.command_words).desired_width(160.0))
+                    .on_hover_text("Forces a command, also in the middle of text (comma = alternatives)");
+                ui.end_row();
+                ui.label("Send word");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut c.send_word).desired_width(120.0));
+                    ui.label("presses");
+                    ui.add(egui::TextEdit::singleline(&mut c.send_keys).desired_width(90.0));
+                });
+                ui.end_row();
+                ui.label("Stop word");
+                ui.add(egui::TextEdit::singleline(&mut c.stop_word).desired_width(160.0));
+                ui.end_row();
+                ui.label("Command detection");
+                ui.vertical(|ui| {
+                    ui.radio_value(
+                        &mut c.command_detection,
+                        CommandDetection::Commands,
+                        "Everything is a command, only what you say after the write word is typed (recommended)",
+                    );
+                    ui.radio_value(
+                        &mut c.command_detection,
+                        CommandDetection::Explicit,
+                        "Always text (commands only after the command word)",
+                    );
+                    ui.radio_value(
+                        &mut c.command_detection,
+                        CommandDetection::Phrases,
+                        "Text, but recognise command phrases anywhere",
+                    );
+                    ui.radio_value(
+                        &mut c.command_detection,
+                        CommandDetection::Ai,
+                        "Text, and AI decides if a command phrase was meant as a command",
+                    );
+                });
+                ui.end_row();
+                ui.label("");
+                ui.checkbox(&mut c.unknown_command_to_agent, "Unknown command → let the agent do it");
+                ui.end_row();
+            });
+            ui.add_space(4.0);
+            ui.label("Difficult words / names (comma-separated) – improves recognition:");
+            ui.add(egui::TextEdit::multiline(&mut c.context_words).desired_rows(2).desired_width(f32::INFINITY));
+        });
+        egui::CollapsingHeader::new("How dictation works").default_open(false).show(ui, |ui| {
+            ui.label(
+                RichText::new(if c.command_detection == CommandDetection::Commands {
+                    format!(
+                        "To type something, say \"{write}\" first: \"{write} see you soon\" types \"see you soon\" – everything after \
+                         \"{write}\" is typed literally, and typing stays on until you say \"{stop_typing}\". Without \"{write}\", what you \
+                         say is treated as a command and never typed: just say what you want, like \"press enter\", \"scroll down\", \
+                         \"open Discord\" or \"select everything and remove it\". \"{write} see you soon and then press enter\" types the \
+                         words and presses Enter. While typing is on, clear commands like \"press enter\" still run; say \"{stop_typing}\" \
+                         first to use AI clicks or agent tasks."
+                    )
+                } else {
+                    format!(
+                        "Say e.g. \"{command} send\" to run a command, or \"{write} see you tomorrow\" to type the words \
+                         literally. The command / write word only counts at the start or after a punctuation mark, so \
+                         \"the command line\" stays text. \"Press enter\" as a separate phrase is always the key. Several words: \
+                         separate them with commas."
+                    )
+                })
+                .weak(),
+            );
+        });
         if let Err(e) = input::validate_combo(&c.send_keys) {
             ui.colored_label(Color32::LIGHT_RED, e);
         }
@@ -422,9 +466,6 @@ impl App {
                 .weak(),
             );
         }
-        ui.add_space(6.0);
-        ui.label("Difficult words / names (comma-separated) – improves recognition:");
-        ui.add(egui::TextEdit::multiline(&mut c.context_words).desired_rows(2).desired_width(f32::INFINITY));
 
         ui.add_space(8.0);
         ui.separator();
@@ -493,15 +534,18 @@ impl App {
                 });
                 ui.horizontal(|ui| {
                     if ui.button("Fetch voices").clicked() {
-                        let (slot, key) = (self.voices.clone(), c.mistral_key.trim().to_string());
-                        *slot.lock().unwrap() = Some(Ok(vec![]));
+                        let (slot, key, loading) = (self.voices.clone(), c.mistral_key.trim().to_string(), self.voices_loading.clone());
+                        loading.store(true, Ordering::Relaxed);
+                        *slot.lock().unwrap() = None;
                         std::thread::spawn(move || {
                             *slot.lock().unwrap() = Some(api::mistral_voices(&key));
+                            loading.store(false, Ordering::Relaxed);
                         });
                     }
                     ui.label(RichText::new("e.g. voice_3145 = Lotte (nl), voice_478 = Sheila (en-US)").weak());
                 });
                 let voices = self.voices.lock().unwrap().clone();
+                let loading = self.voices_loading.load(Ordering::Relaxed);
                 match voices {
                     Some(Ok(list)) if !list.is_empty() => {
                         egui::ScrollArea::vertical().id_salt("voices").max_height(180.0).show(ui, |ui| {
@@ -513,12 +557,20 @@ impl App {
                         });
                     }
                     Some(Ok(_)) => {
-                        ui.spinner();
+                        if loading {
+                            ui.spinner();
+                        } else {
+                            ui.label(RichText::new("No voices found for this key").weak());
+                        }
                     }
                     Some(Err(e)) => {
                         ui.colored_label(Color32::LIGHT_RED, e);
                     }
-                    None => {}
+                    None => {
+                        if loading {
+                            ui.spinner();
+                        }
+                    }
                 }
             }
         }
@@ -673,126 +725,144 @@ impl App {
             ui.checkbox(&mut self.show_keys, "Show keys");
             if ui.button("Test connection / fetch models").clicked() {
                 let (base, key, _) = c.stt_endpoint();
-                let slot = self.models.clone();
-                *slot.lock().unwrap() = Some(Ok(vec![]));
+                let (slot, loading) = (self.models.clone(), self.models_loading.clone());
+                loading.store(true, Ordering::Relaxed);
+                *slot.lock().unwrap() = None;
                 std::thread::spawn(move || {
                     *slot.lock().unwrap() = Some(api::list_models(&base, &key));
+                    loading.store(false, Ordering::Relaxed);
                 });
             }
         });
         let models = self.models.lock().unwrap().clone();
+        let models_loading = self.models_loading.load(Ordering::Relaxed);
         match models {
             Some(Ok(list)) if !list.is_empty() => {
-                ui.colored_label(Color32::LIGHT_GREEN, format!("Connection OK – {} models. Audio models:", list.len()));
-                let audio_models: Vec<_> = list
-                    .into_iter()
-                    .filter(|m| ["voxtral", "transcri", "whisper", "tts", "audio"].iter().any(|k| m.contains(k)))
-                    .collect();
-                egui::ScrollArea::vertical().id_salt("models").max_height(150.0).show(ui, |ui| {
-                    for m in audio_models {
-                        ui.horizontal(|ui| {
-                            ui.monospace(&m);
-                            match c.stt_provider {
-                                SttProvider::Mistral => {
-                                    if ui.small_button("→ transcription").clicked() {
-                                        c.mistral_stt_model = m.clone();
+                ui.colored_label(Color32::LIGHT_GREEN, format!("Connection OK – {} models.", list.len()));
+                egui::CollapsingHeader::new("Audio models (click to assign)").default_open(true).show(ui, |ui| {
+                    let audio_models: Vec<_> = list
+                        .into_iter()
+                        .filter(|m| ["voxtral", "transcri", "whisper", "tts", "audio"].iter().any(|k| m.contains(k)))
+                        .collect();
+                    egui::ScrollArea::vertical().id_salt("models").max_height(150.0).show(ui, |ui| {
+                        for m in audio_models {
+                            ui.horizontal(|ui| {
+                                ui.monospace(&m);
+                                match c.stt_provider {
+                                    SttProvider::Mistral => {
+                                        if ui.small_button("→ transcription").clicked() {
+                                            c.mistral_stt_model = m.clone();
+                                        }
+                                        if ui.small_button("→ realtime").clicked() {
+                                            c.mistral_realtime_model = m.clone();
+                                        }
+                                        if ui.small_button("→ read aloud").clicked() {
+                                            c.mistral_tts_model = m.clone();
+                                        }
                                     }
-                                    if ui.small_button("→ realtime").clicked() {
-                                        c.mistral_realtime_model = m.clone();
-                                    }
-                                    if ui.small_button("→ read aloud").clicked() {
-                                        c.mistral_tts_model = m.clone();
+                                    SttProvider::Custom => {
+                                        if ui.small_button("→ transcription").clicked() {
+                                            c.custom_stt_model = m.clone();
+                                        }
                                     }
                                 }
-                                SttProvider::Custom => {
-                                    if ui.small_button("→ transcription").clicked() {
-                                        c.custom_stt_model = m.clone();
-                                    }
-                                }
-                            }
-                        });
-                    }
+                            });
+                        }
+                    });
                 });
             }
             Some(Ok(_)) => {
-                ui.spinner();
+                if models_loading {
+                    ui.spinner();
+                } else {
+                    ui.label(RichText::new("Connected, but the server returned no models").weak());
+                }
             }
             Some(Err(e)) => {
                 ui.colored_label(Color32::LIGHT_RED, e);
             }
-            None => {}
+            None => {
+                if models_loading {
+                    ui.spinner();
+                }
+            }
         }
 
         ui.add_space(8.0);
-        ui.heading("Hotkeys");
-        egui::Grid::new("hk").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-            ui.label("Dictation");
-            ui.add(egui::TextEdit::singleline(&mut c.hotkey_dictate).desired_width(160.0));
-            ui.end_row();
-            ui.label("Read selection aloud");
-            ui.add(egui::TextEdit::singleline(&mut c.hotkey_read).desired_width(160.0));
-            ui.end_row();
-            ui.label("Agent (speak a task)");
-            ui.add(egui::TextEdit::singleline(&mut c.hotkey_agent).desired_width(160.0));
-            ui.end_row();
+        egui::CollapsingHeader::new("Hotkeys").default_open(false).show(ui, |ui| {
+            egui::Grid::new("hk").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("Dictation");
+                ui.add(egui::TextEdit::singleline(&mut c.hotkey_dictate).desired_width(160.0));
+                ui.end_row();
+                ui.label("Read selection aloud");
+                ui.add(egui::TextEdit::singleline(&mut c.hotkey_read).desired_width(160.0));
+                ui.end_row();
+                ui.label("Agent (speak a task)");
+                ui.add(egui::TextEdit::singleline(&mut c.hotkey_agent).desired_width(160.0));
+                ui.end_row();
+            });
+            ui.label(RichText::new("Format: ctrl+alt+h, ctrl+shift+space, alt+F9, F8 … (Win+H itself belongs to Windows)").weak());
         });
-        ui.label(RichText::new("Format: ctrl+alt+h, ctrl+shift+space, alt+F9, F8 … (Win+H itself belongs to Windows)").weak());
         if !self.hk_error.is_empty() {
             ui.colored_label(Color32::LIGHT_RED, &self.hk_error);
         }
 
-        ui.add_space(8.0);
-        ui.heading("Microphone");
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("mic")
-                .width(300.0)
-                .selected_text(if c.input_device.is_empty() { "Default microphone" } else { &c.input_device })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut c.input_device, String::new(), "Default microphone");
-                    for d in &self.devices {
-                        ui.selectable_value(&mut c.input_device, d.clone(), d);
-                    }
-                });
-            if ui.button("↻").on_hover_text("Refresh list").clicked() {
-                self.devices = audio::list_input_devices();
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new("Microphone").default_open(false).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("mic")
+                    .width(300.0)
+                    .selected_text(if c.input_device.is_empty() { "Default microphone" } else { &c.input_device })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut c.input_device, String::new(), "Default microphone");
+                        for d in &self.devices {
+                            ui.selectable_value(&mut c.input_device, d.clone(), d);
+                        }
+                    });
+                if ui.button("↻").on_hover_text("Refresh list").clicked() {
+                    self.devices = audio::list_input_devices();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Speech threshold");
+                ui.add(egui::Slider::new(&mut c.vad_threshold, 0.002..=0.1).logarithmic(true));
+            });
+            ui.label(
+                RichText::new("Lower = more sensitive. While recording you see the level at the top; speech must go above the threshold.")
+                    .weak(),
+            );
+            if self.shared.recording.load(Ordering::Relaxed) {
+                let lvl = self.shared.level();
+                let col = if lvl > c.vad_threshold { Color32::LIGHT_GREEN } else { Color32::GRAY };
+                ui.colored_label(col, format!("Level now: {lvl:.3}  (threshold {:.3})", c.vad_threshold));
             }
         });
-        ui.horizontal(|ui| {
-            ui.label("Speech threshold");
-            ui.add(egui::Slider::new(&mut c.vad_threshold, 0.002..=0.1).logarithmic(true));
-        });
-        ui.label(
-            RichText::new("Lower = more sensitive. While recording you see the level at the top; speech must go above the threshold.")
-                .weak(),
-        );
-        if self.shared.recording.load(Ordering::Relaxed) {
-            let lvl = self.shared.level();
-            let col = if lvl > c.vad_threshold { Color32::LIGHT_GREEN } else { Color32::GRAY };
-            ui.colored_label(col, format!("Level now: {lvl:.3}  (threshold {:.3})", c.vad_threshold));
-        }
 
-        ui.add_space(8.0);
-        ui.heading("Other");
-        ui.checkbox(&mut c.beeps, "Beep on start/stop");
-        ui.checkbox(&mut c.always_on_top, "Window always on top");
-        ui.add_space(8.0);
-        ui.heading("Always listening");
-        ui.checkbox(&mut c.always_listening, "Always listen for the wake phrase");
-        ui.horizontal(|ui| {
-            ui.label("Wake phrase");
-            ui.add(egui::TextEdit::singleline(&mut c.wake_phrase).desired_width(200.0));
-            ui.label(RichText::new("(comma = alternatives)").weak());
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new("Other").default_open(false).show(ui, |ui| {
+            ui.checkbox(&mut c.beeps, "Beep on start/stop");
+            ui.checkbox(&mut c.always_on_top, "Window always on top");
         });
-        ui.checkbox(&mut c.start_with_windows, "Start SpeechControl with Windows");
-        ui.label(
-            RichText::new(
-                "While SpeechControl is running and you are not dictating, it listens for the wake phrase \
-                 (default \"start speechcontrol\") and then starts dictation, like pressing the hotkey. Every pause is sent \
-                 to your speech provider for recognition, so this uses API credits and audio leaves your PC. With \
-                 \"Start with Windows\" the program runs all the time, so the phrase always works.",
-            )
-            .weak(),
-        );
+
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new("Always listening (wake phrase)").default_open(false).show(ui, |ui| {
+            ui.checkbox(&mut c.always_listening, "Always listen for the wake phrase");
+            ui.horizontal(|ui| {
+                ui.label("Wake phrase");
+                ui.add(egui::TextEdit::singleline(&mut c.wake_phrase).desired_width(200.0));
+                ui.label(RichText::new("(comma = alternatives)").weak());
+            });
+            ui.checkbox(&mut c.start_with_windows, "Start SpeechControl with Windows");
+            ui.label(
+                RichText::new(
+                    "While SpeechControl is running and you are not dictating, it listens for the wake phrase \
+                     (default \"start speechcontrol\") and then starts dictation, like pressing the hotkey. Every pause is sent \
+                     to your speech provider for recognition, so this uses API credits and audio leaves your PC. With \
+                     \"Start with Windows\" the program runs all the time, so the phrase always works.",
+                )
+                .weak(),
+            );
+        });
         ui.add_space(4.0);
         ui.label(
             RichText::new(format!(
@@ -814,7 +884,7 @@ impl App {
         ui.label(format!(
             "• Press {} and speak a task (e.g. \"open Notepad and write a shopping list\"), press again to start.\n\
              • Or while dictating say \"{}\" followed by the task.\n\
-             • Quick single click: say \"{}\" + what to click (e.g. \"klik op de stuur knop bij VS Code\").\n\
+             • Quick single click: say \"{}\" + what to click (e.g. \"click on the send button in VS Code\").\n\
              • Press the agent hotkey again (or Stop task) to stop it, or say \"{}, stop\".\n\
              • Still busy? A new task waits until the current one is done. Ask \"{}, are you done?\" to hear what it is doing.",
             self.cfg.hotkey_agent,
@@ -858,85 +928,87 @@ impl App {
         ui.checkbox(&mut c.agent_confirm_start, "Wait for my \"yes\" before starting a task");
         ui.checkbox(&mut c.mute_while_talking, "Ignore the microphone while the AI talks")
             .on_hover_text("Keeps the AI from hearing itself through your speakers. With headphones you can turn this off, so you can keep dictating while it talks.");
-        ui.checkbox(&mut c.status_panel, "Show a small status panel on the screen with the mouse (busy / waiting for you / ready)");
+        ui.checkbox(&mut c.status_panel, "Show a small status panel on the screen with the mouse (busy / waiting for you / ready; questions always appear)");
         ui.add_enabled(c.status_panel, egui::Checkbox::new(&mut c.status_always, "Keep it visible (small) while it is ready for the next task"));
         ui.label(RichText::new("The voice is the one from the Read aloud tab.").weak());
 
         ui.add_space(8.0);
-        ui.heading("AI model (sees the screen)");
-        egui::Grid::new("vision").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-            ui.label("Speed");
-            ui.vertical(|ui| {
-                ui.radio_value(&mut c.fast_mode, true, "Fast: only the fast model");
-                ui.radio_value(&mut c.fast_mode, false, "Accurate: the accurate model finds, the fast one checks");
+        egui::CollapsingHeader::new("AI models").default_open(false).show(ui, |ui| {
+            egui::Grid::new("vision").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("Speed");
+                ui.vertical(|ui| {
+                    ui.radio_value(&mut c.fast_mode, true, "Fast: only the fast model");
+                    ui.radio_value(&mut c.fast_mode, false, "Accurate: the accurate model finds, the fast one checks");
+                });
+                ui.end_row();
+                ui.label("Fast model");
+                ui.text_edit_singleline(&mut c.mistral_fast_model);
+                ui.end_row();
+                ui.label("Command model");
+                ui.text_edit_singleline(&mut c.mistral_command_model)
+                    .on_hover_text("Turns what you say into commands (text only, no screenshots)");
+                ui.end_row();
+                ui.label("Accurate model");
+                ui.add_enabled(!c.fast_mode, egui::TextEdit::singleline(&mut c.mistral_vision_model));
+                ui.end_row();
             });
-            ui.end_row();
-            ui.label("Fast model");
-            ui.text_edit_singleline(&mut c.mistral_fast_model);
-            ui.end_row();
-            ui.label("Command model");
-            ui.text_edit_singleline(&mut c.mistral_command_model)
-                .on_hover_text("Turns what you say into commands (text only, no screenshots)");
-            ui.end_row();
-            ui.label("Accurate model");
-            ui.add_enabled(!c.fast_mode, egui::TextEdit::singleline(&mut c.mistral_vision_model));
-            ui.end_row();
-            ui.label("Key");
-            ui.label(RichText::new("uses your Mistral key from Settings").weak());
-            ui.end_row();
+            ui.label(RichText::new("All models use your Mistral key from Settings.").weak());
         });
-        ui.add_space(6.0);
-        ui.heading("Behaviour");
-        egui::Grid::new("agentopts").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-            ui.label("Agent trigger words");
-            ui.add(egui::TextEdit::singleline(&mut c.agent_words).desired_width(260.0));
-            ui.end_row();
-            ui.label("Single-click trigger words");
-            ui.add(egui::TextEdit::singleline(&mut c.ai_click_words).desired_width(260.0));
-            ui.end_row();
-            ui.label("Max steps per task");
-            ui.add(egui::Slider::new(&mut c.agent_max_steps, 1..=50));
-            ui.end_row();
-            ui.label("Give up if not found within");
-            ui.add(egui::Slider::new(&mut c.find_timeout_s, 3..=60).suffix(" s"));
-            ui.end_row();
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new("Behaviour").default_open(false).show(ui, |ui| {
+            egui::Grid::new("agentopts").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("Agent trigger words");
+                ui.add(egui::TextEdit::singleline(&mut c.agent_words).desired_width(260.0));
+                ui.end_row();
+                ui.label("Single-click trigger words");
+                ui.add(egui::TextEdit::singleline(&mut c.ai_click_words).desired_width(260.0));
+                ui.end_row();
+                ui.label("Max steps per task");
+                ui.add(egui::Slider::new(&mut c.agent_max_steps, 1..=50));
+                ui.end_row();
+                ui.label("Give up if not found within");
+                ui.add(egui::Slider::new(&mut c.find_timeout_s, 3..=60).suffix(" s"));
+                ui.end_row();
+            });
+            ui.checkbox(&mut c.agent_confirm, "Ask before sending, posting, buying or deleting");
+            ui.checkbox(&mut c.ai_verify, "Check every single click with a second screenshot");
+            ui.checkbox(&mut c.ai_retry, "Retry once if the check fails");
+            ui.label(RichText::new("Several trigger words: separate them with commas.").weak());
         });
-        ui.checkbox(&mut c.agent_confirm, "Ask before sending, posting, buying or deleting");
-        ui.checkbox(&mut c.ai_verify, "Check every single click with a second screenshot");
-        ui.checkbox(&mut c.ai_retry, "Retry once if the check fails");
-        ui.label(RichText::new("Several trigger words: separate them with commas.").weak());
-
-        ui.add_space(8.0);
-        ui.heading("Detection (what can be clicked)");
-        ui.checkbox(&mut c.screen_ocr, "Also find text (OCR) and icons on the screen, and look closer if nothing matches")
-            .on_hover_text(
-                "Windows does not report everything (e.g. text in images, some apps and icons). With this on, the \
-                 screen is also read with the built-in Windows OCR and searched for icons. If the AI still finds \
-                 nothing, it zooms in on the right area and searches again for small text and icons.",
-            );
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut c.live_boxes, "Show the clickable boxes live on screen");
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new("Detection (what can be clicked)").default_open(false).show(ui, |ui| {
+            ui.checkbox(&mut c.screen_ocr, "Also find text (OCR) and icons on the screen, and look closer if nothing matches")
+                .on_hover_text(
+                    "Windows does not report everything (e.g. text in images, some apps and icons). With this on, the \
+                     screen is also read with the built-in Windows OCR and searched for icons. If the AI still finds \
+                     nothing, it zooms in on the right area and searches again for small text and icons.",
+                );
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut c.live_boxes, "Show the clickable boxes live on screen");
+                if c.live_boxes {
+                    let n = overlay::COUNT.load(Ordering::Relaxed);
+                    ui.label(RichText::new(format!("{n} boxes")).weak());
+                }
+            });
             if c.live_boxes {
-                let n = overlay::COUNT.load(Ordering::Relaxed);
-                ui.label(RichText::new(format!("{n} boxes")).weak());
+                ui.horizontal_wrapped(|ui| {
+                    let sw = |ui: &mut egui::Ui, c: [u8; 4], t: &str| {
+                        ui.label(RichText::new("■").color(Color32::from_rgb(c[0], c[1], c[2])));
+                        ui.label(RichText::new(t).weak());
+                    };
+                    sw(ui, vision::source_color(Source::Windows), "Windows element");
+                    sw(ui, vision::source_color(Source::Text), "text (OCR)");
+                    sw(ui, vision::source_color(Source::Icon), "icon (image analysis)");
+                });
+                ui.label(
+                    RichText::new(
+                        "The boxes follow the screen your mouse is on and refresh about every second. They are 67% transparent. \
+                         You can click straight through them, and they never appear in screenshots. The numbers are the ones the AI sees.",
+                    )
+                    .weak(),
+                );
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            let sw = |ui: &mut egui::Ui, c: [u8; 4], t: &str| {
-                ui.label(RichText::new("■").color(Color32::from_rgb(c[0], c[1], c[2])));
-                ui.label(RichText::new(t).weak());
-            };
-            sw(ui, vision::source_color(Source::Windows), "Windows element");
-            sw(ui, vision::source_color(Source::Text), "text (OCR)");
-            sw(ui, vision::source_color(Source::Icon), "icon (image analysis)");
-        });
-        ui.label(
-            RichText::new(
-                "The boxes follow the screen your mouse is on and refresh about every second. They are 67% transparent. \
-                 You can click straight through them, and they never appear in screenshots. The numbers are the ones the AI sees.",
-            )
-            .weak(),
-        );
     }
 
     // ------------------------------------------------------------------ history
@@ -972,6 +1044,8 @@ impl App {
         });
         ui.separator();
         let entries = history::snapshot();
+        // Texturen van items die uit de lijst zijn gevallen vrijgeven (anders blijft het VRAM vol lopen)
+        self.hist_textures.retain(|(id, _), _| entries.iter().any(|e| e.id == *id));
         if entries.is_empty() {
             ui.label("No screenshots yet. They appear here when an AI click, agent or image click runs.");
             return;

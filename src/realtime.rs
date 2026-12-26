@@ -83,7 +83,9 @@ pub fn run(
         e => format!("Realtime connection failed: {e}"),
     })?;
 
-    // Wacht op session.created
+    // Wacht op session.created. Niet-blocking, zodat de deadline ook echt werkt
+    // (anders blokkeert ws.read() eindeloos als de server niets stuurt).
+    set_nonblocking(&ws, true);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if Instant::now() > deadline {
@@ -99,6 +101,9 @@ pub fn run(
                 }
             }
             Ok(_) => {}
+            Err(e) if is_would_block(&e) => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
             Err(e) => return Err(format!("Realtime error: {e}")),
         }
     }
@@ -110,14 +115,13 @@ pub fn run(
     if !lang.is_empty() {
         session["language"] = json!(lang);
     }
-    let words = cfg.context_list();
+    let words = cfg.stt_context();
     if !words.is_empty() {
         session["context_bias"] = json!(words);
     }
     ws.send(Message::text(json!({ "type": "session.update", "session": session }).to_string()))
         .map_err(|e| e.to_string())?;
 
-    set_nonblocking(&ws, true);
     let b64 = base64::engine::general_purpose::STANDARD;
     let mut pending = String::new();
     let mut last_delta = Instant::now();
@@ -146,7 +150,14 @@ pub fn run(
                         }
                     }
                     Ok(RtAudio::End) | Err(TryRecvError::Disconnected) => {
-                        let _ = ws.write(Message::text(json!({ "type": "input_audio.end" }).to_string()));
+                        // Bij een echte fout geen "ended" doen: anders wacht hij 15 s op een
+                        // transcription.done die nooit komt en gaat de laatste tekst stil verloren.
+                        // (WouldBlock is geen fout: tungstenite bewaart het frame en próóbeert het bij de flush opnieuw.)
+                        if let Err(e) = ws.write(Message::text(json!({ "type": "input_audio.end" }).to_string())) {
+                            if !is_would_block(&e) {
+                                return Err(format!("Realtime error: {e}"));
+                            }
+                        }
                         ended = true;
                         end_deadline = Instant::now() + Duration::from_secs(15);
                         break;

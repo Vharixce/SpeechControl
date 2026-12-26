@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Zo zet je de schrijfmodus uit: die blijft aan staan tot je dit zegt.
+pub const STOP_TYPING: &str = "stop typing, stop met typen";
+
 /// Hoeveel de AI hardop zegt.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TalkLevel {
@@ -465,5 +468,42 @@ impl Config {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect()
+    }
+
+    /// Woorden die de spraakherkenning extra moet kennen: de commandowoorden (schrijfwoord, stop typing,
+    /// send/stop, commandowoord, macro's, wake-zin) plus de "difficult words".
+    /// Dat verbetert de herkenning van precies de woorden waar de commando-herkenning op stuurt.
+    /// Volgorde is belangrijk: bij afkappen (max 60) vallen de vrije difficult words het eerst af,
+    /// niet de macro's en commandowoorden waar deze functie voor bedoeld is.
+    pub fn stt_context(&self) -> Vec<String> {
+        fn push(out: &mut Vec<String>, field: &str) {
+            for w in field.split(',') {
+                let w = w.trim();
+                if !w.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(w)) {
+                    out.push(w.to_string());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        push(&mut out, &self.write_words);
+        push(&mut out, STOP_TYPING);
+        push(&mut out, &self.command_words);
+        push(&mut out, &self.send_word);
+        push(&mut out, &self.stop_word);
+        push(&mut out, &self.wake_phrase);
+        push(&mut out, &self.agent_words);
+        push(&mut out, &self.ai_click_words);
+        for c in &self.commands {
+            if c.enabled {
+                push(&mut out, &c.phrase);
+            }
+        }
+        for w in self.context_list() {
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(&w)) {
+                out.push(w);
+            }
+        }
+        out.truncate(60);
+        out
     }
 }

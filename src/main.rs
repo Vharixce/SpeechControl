@@ -43,8 +43,8 @@ fn main() -> eframe::Result {
             .with_title(win::TITLE)
             // Leeg = niet het standaardplaatje van egui; ui.rs zet het icoon uit het .exe-bestand
             .with_icon(eframe::egui::IconData::default())
-            .with_inner_size([600.0, 720.0])
-            .with_min_inner_size([440.0, 360.0]),
+            .with_inner_size([780.0, 740.0])
+            .with_min_inner_size([560.0, 400.0]),
         ..Default::default()
     };
     eframe::run_native(
