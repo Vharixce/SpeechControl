@@ -2,8 +2,7 @@
 
 use crate::api::{self, VoiceInfo};
 use crate::config::{
-    self, CommandDetection, Config, InsertMethod, InsertTarget, Mode, MouseButton, Step, SttProvider, TalkLevel, TtsProvider, VisionProvider,
-    VoiceCommand,
+    self, CommandDetection, Config, InsertMethod, InsertTarget, Mode, MouseButton, Step, SttProvider, TalkLevel, TtsProvider, VoiceCommand,
 };
 use crate::engine::{Cmd, Shared, State};
 use crate::uia::Source;
@@ -59,6 +58,7 @@ pub struct App {
     hist_textures: HashMap<(u64, usize), Option<egui::TextureHandle>>,
     hist_zoom: Option<(u64, usize)>,
     logo: egui::TextureHandle,
+    autostart_applied: bool,
 }
 
 /// Het logo naast de grote knop; al verkleind, zodat het scherp blijft.
@@ -116,14 +116,21 @@ impl App {
             hist_textures: HashMap::new(),
             hist_zoom: None,
             logo: load_logo(&cc.egui_ctx),
+            autostart_applied: false,
         };
         win::set_window_icon();
         app.apply_hotkeys();
+        if app.cfg.start_with_windows {
+            if let Err(e) = win::set_autostart(true) {
+                app.shared.log(format!("Start with Windows failed: {e}"));
+            }
+            app.autostart_applied = true;
+        }
         if app.cfg.always_on_top {
             cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
             app.on_top_applied = true;
         }
-        if app.cfg.mistral_key.is_empty() && app.cfg.openai_key.is_empty() {
+        if app.cfg.mistral_key.is_empty() {
             app.tab = Tab::Settings;
         }
         app
@@ -190,6 +197,12 @@ impl App {
             self.on_top_applied = self.cfg.always_on_top;
             let level = if self.on_top_applied { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+        }
+        if self.cfg.start_with_windows != self.autostart_applied {
+            self.autostart_applied = self.cfg.start_with_windows;
+            if let Err(e) = win::set_autostart(self.autostart_applied) {
+                self.shared.log(format!("Start with Windows failed: {e}"));
+            }
         }
     }
 
@@ -354,15 +367,6 @@ impl App {
             ui.label("Stop word");
             ui.add(egui::TextEdit::singleline(&mut c.stop_word).desired_width(160.0));
             ui.end_row();
-            ui.label("Command word");
-            ui.add(egui::TextEdit::singleline(&mut c.command_words).desired_width(160.0))
-                .on_hover_text("After this word a command always follows, also in the middle of text you are writing");
-            ui.end_row();
-            ui.label("Write word");
-            ui.add(egui::TextEdit::singleline(&mut c.write_words).desired_width(160.0))
-                .on_hover_text("Everything after this word is typed exactly as you say it. Without these words in the list, \
-                     write / type / schrijf / typ / schreib / écris / escribe / scrivi and more also work when everything is a command.");
-            ui.end_row();
             ui.label("Other speech");
             ui.vertical(|ui| {
                 ui.radio_value(
@@ -393,11 +397,13 @@ impl App {
         });
         ui.label(
             RichText::new(if c.command_detection == CommandDetection::Commands {
-                "Just say what you want: \"press enter\", \"scroll down\", \"open Discord\", \"select everything and remove it\". \
-                 To type something say \"write …\" or \"schrijf …\": \"write see you soon and then press enter\" types the words and \
-                 presses Enter. Keep talking within a few seconds to add more text. Remarks that are no command are never typed."
+                "To type something, say \"type\" first: \"type see you soon\" types \"see you soon\" – everything after \
+                 \"type\" is typed literally, and typing stays on until you say \"stop typing\". Without \"type\", what you \
+                 say is treated as a command and never typed: just say what you want, like \"press enter\", \"scroll down\", \
+                 \"open Discord\" or \"select everything and remove it\". \"type see you soon and then press enter\" types the \
+                 words and presses Enter."
             } else {
-                "Say e.g. \"commando verstuur\" to run a command, or \"schrijf verstuur het morgen\" to type the words \
+                "Say e.g. \"command send\" to run a command, or \"type see you tomorrow\" to type the words \
                  literally. The command / write word only counts at the start or after a punctuation mark, so \
                  \"the command line\" stays text. \"Press enter\" as a separate phrase is always the key. Several words: \
                  separate them with commas."
@@ -457,7 +463,6 @@ impl App {
         ui.horizontal(|ui| {
             ui.radio_value(&mut c.tts_provider, TtsProvider::Windows, "Windows (free, offline)");
             ui.radio_value(&mut c.tts_provider, TtsProvider::Mistral, "Mistral");
-            ui.radio_value(&mut c.tts_provider, TtsProvider::OpenAI, "OpenAI");
         });
         match c.tts_provider {
             TtsProvider::Windows => {
@@ -515,17 +520,6 @@ impl App {
                     }
                     None => {}
                 }
-            }
-            TtsProvider::OpenAI => {
-                egui::Grid::new("otts").num_columns(2).show(ui, |ui| {
-                    ui.label("Model");
-                    ui.text_edit_singleline(&mut c.openai_tts_model);
-                    ui.end_row();
-                    ui.label("Voice");
-                    ui.text_edit_singleline(&mut c.openai_voice);
-                    ui.end_row();
-                });
-                ui.label(RichText::new("Voices: alloy, ash, coral, echo, fable, nova, onyx, sage, shimmer…").weak());
             }
         }
     }
@@ -646,16 +640,12 @@ impl App {
         ui.heading("Speech recognition");
         ui.horizontal(|ui| {
             ui.radio_value(&mut c.stt_provider, SttProvider::Mistral, "Mistral");
-            ui.radio_value(&mut c.stt_provider, SttProvider::OpenAI, "OpenAI (ChatGPT)");
             ui.radio_value(&mut c.stt_provider, SttProvider::Custom, "Custom server");
         });
         let show = self.show_keys;
         egui::Grid::new("keys").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Mistral API key");
             ui.add(egui::TextEdit::singleline(&mut c.mistral_key).password(!show).desired_width(300.0));
-            ui.end_row();
-            ui.label("OpenAI API key");
-            ui.add(egui::TextEdit::singleline(&mut c.openai_key).password(!show).desired_width(300.0));
             ui.end_row();
             match c.stt_provider {
                 SttProvider::Mistral => {
@@ -664,11 +654,6 @@ impl App {
                     ui.end_row();
                     ui.label("Model (realtime)");
                     ui.text_edit_singleline(&mut c.mistral_realtime_model);
-                    ui.end_row();
-                }
-                SttProvider::OpenAI => {
-                    ui.label("Model");
-                    ui.text_edit_singleline(&mut c.openai_stt_model);
                     ui.end_row();
                 }
                 SttProvider::Custom => {
@@ -717,14 +702,6 @@ impl App {
                                     }
                                     if ui.small_button("→ read aloud").clicked() {
                                         c.mistral_tts_model = m.clone();
-                                    }
-                                }
-                                SttProvider::OpenAI => {
-                                    if ui.small_button("→ transcription").clicked() {
-                                        c.openai_stt_model = m.clone();
-                                    }
-                                    if ui.small_button("→ read aloud").clicked() {
-                                        c.openai_tts_model = m.clone();
                                     }
                                 }
                                 SttProvider::Custom => {
@@ -798,6 +775,24 @@ impl App {
         ui.heading("Other");
         ui.checkbox(&mut c.beeps, "Beep on start/stop");
         ui.checkbox(&mut c.always_on_top, "Window always on top");
+        ui.add_space(8.0);
+        ui.heading("Always listening");
+        ui.checkbox(&mut c.always_listening, "Always listen for the wake phrase");
+        ui.horizontal(|ui| {
+            ui.label("Wake phrase");
+            ui.add(egui::TextEdit::singleline(&mut c.wake_phrase).desired_width(200.0));
+            ui.label(RichText::new("(comma = alternatives)").weak());
+        });
+        ui.checkbox(&mut c.start_with_windows, "Start SpeechControl with Windows");
+        ui.label(
+            RichText::new(
+                "While SpeechControl is running and you are not dictating, it listens for the wake phrase \
+                 (default \"start speechcontrol\") and then starts dictation, like pressing the hotkey. Every pause is sent \
+                 to your speech provider for recognition, so this uses API credits and audio leaves your PC. With \
+                 \"Start with Windows\" the program runs all the time, so the phrase always works.",
+            )
+            .weak(),
+        );
         ui.add_space(4.0);
         ui.label(
             RichText::new(format!(
@@ -869,50 +864,26 @@ impl App {
 
         ui.add_space(8.0);
         ui.heading("AI model (sees the screen)");
-        ui.horizontal(|ui| {
-            ui.radio_value(&mut c.vision_provider, VisionProvider::Mistral, "Mistral");
-            ui.radio_value(&mut c.vision_provider, VisionProvider::OpenAI, "OpenAI");
-            ui.radio_value(&mut c.vision_provider, VisionProvider::Claude, "Claude (best at this)");
-        });
-        let show = self.show_keys;
-        egui::Grid::new("vision").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| match c.vision_provider {
-            VisionProvider::Mistral => {
-                ui.label("Speed");
-                ui.vertical(|ui| {
-                    ui.radio_value(&mut c.fast_mode, true, "Fast: only the fast model");
-                    ui.radio_value(&mut c.fast_mode, false, "Accurate: the accurate model finds, the fast one checks");
-                });
-                ui.end_row();
-                ui.label("Fast model");
-                ui.text_edit_singleline(&mut c.mistral_fast_model);
-                ui.end_row();
-                ui.label("Command model");
-                ui.text_edit_singleline(&mut c.mistral_command_model)
-                    .on_hover_text("Turns what you say into commands (text only, no screenshots)");
-                ui.end_row();
-                ui.label("Accurate model");
-                ui.add_enabled(!c.fast_mode, egui::TextEdit::singleline(&mut c.mistral_vision_model));
-                ui.end_row();
-                ui.label("Key");
-                ui.label(RichText::new("uses your Mistral key from Settings").weak());
-                ui.end_row();
-            }
-            VisionProvider::OpenAI => {
-                ui.label("Model");
-                ui.text_edit_singleline(&mut c.openai_vision_model);
-                ui.end_row();
-                ui.label("Key");
-                ui.label(RichText::new("uses your OpenAI key from Settings").weak());
-                ui.end_row();
-            }
-            VisionProvider::Claude => {
-                ui.label("Model");
-                ui.text_edit_singleline(&mut c.claude_vision_model);
-                ui.end_row();
-                ui.label("Claude API key");
-                ui.add(egui::TextEdit::singleline(&mut c.claude_key).password(!show).desired_width(300.0));
-                ui.end_row();
-            }
+        egui::Grid::new("vision").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label("Speed");
+            ui.vertical(|ui| {
+                ui.radio_value(&mut c.fast_mode, true, "Fast: only the fast model");
+                ui.radio_value(&mut c.fast_mode, false, "Accurate: the accurate model finds, the fast one checks");
+            });
+            ui.end_row();
+            ui.label("Fast model");
+            ui.text_edit_singleline(&mut c.mistral_fast_model);
+            ui.end_row();
+            ui.label("Command model");
+            ui.text_edit_singleline(&mut c.mistral_command_model)
+                .on_hover_text("Turns what you say into commands (text only, no screenshots)");
+            ui.end_row();
+            ui.label("Accurate model");
+            ui.add_enabled(!c.fast_mode, egui::TextEdit::singleline(&mut c.mistral_vision_model));
+            ui.end_row();
+            ui.label("Key");
+            ui.label(RichText::new("uses your Mistral key from Settings").weak());
+            ui.end_row();
         });
         ui.add_space(6.0);
         ui.heading("Behaviour");
@@ -925,6 +896,9 @@ impl App {
             ui.end_row();
             ui.label("Max steps per task");
             ui.add(egui::Slider::new(&mut c.agent_max_steps, 1..=50));
+            ui.end_row();
+            ui.label("Give up if not found within");
+            ui.add(egui::Slider::new(&mut c.find_timeout_s, 3..=60).suffix(" s"));
             ui.end_row();
         });
         ui.checkbox(&mut c.agent_confirm, "Ask before sending, posting, buying or deleting");
@@ -958,8 +932,8 @@ impl App {
         });
         ui.label(
             RichText::new(
-                "The boxes follow the screen your mouse is on and refresh about every second. You can click straight \
-                 through them, and they never appear in screenshots. The numbers are the ones the AI sees.",
+                "The boxes follow the screen your mouse is on and refresh about every second. They are 67% transparent. \
+                 You can click straight through them, and they never appear in screenshots. The numbers are the ones the AI sees.",
             )
             .weak(),
         );

@@ -1,4 +1,4 @@
-//! Voorlezen (tekst naar spraak): Windows-stemmen, Mistral of OpenAI.
+//! Voorlezen (tekst naar spraak): Windows-stemmen of Mistral.
 //!
 //! Twee soorten: `Speak` (tekst voorlezen op verzoek, onderbreekt alles) en `Say` (de AI praat
 //! tijdens het werken). `Say` gaat in een korte wachtrij: van gedachten blijft alleen de nieuwste
@@ -40,7 +40,7 @@ struct Item {
     kind: Kind,
     /// Alleen om gesloten te worden als het item klaar is.
     done: Option<Sender<()>>,
-    /// Audio die al opgehaald wordt (Mistral/OpenAI).
+    /// Audio die al opgehaald wordt (Mistral).
     wav: Option<Receiver<Result<Vec<u8>, String>>>,
     at: Instant,
 }
@@ -241,11 +241,7 @@ fn play(shared: &Shared, wav: &[u8], generation: u64) {
 }
 
 fn fetch(cfg: &Config, text: &str) -> Result<Vec<u8>, String> {
-    let r = match cfg.tts_provider {
-        TtsProvider::Mistral => api::mistral_speech(cfg, text.trim()),
-        _ => api::openai_speech(cfg, text.trim()),
-    };
-    r.map(win::fix_wav_header)
+    api::mistral_speech(cfg, text.trim()).map(win::fix_wav_header)
 }
 
 fn speak_windows(t: &mut tts::Tts, cfg: &Config, text: &str) -> Result<(), String> {
@@ -309,7 +305,7 @@ fn chunks(text: &str, max: usize) -> Vec<String> {
 }
 
 fn speak_api(shared: Arc<Shared>, cfg: Config, text: String, generation: u64) {
-    let max = if cfg.tts_provider == TtsProvider::Mistral { 1200 } else { 3000 };
+    let max = 1200;
     let parts = chunks(&text, max);
     let (tx, rx) = unbounded::<Vec<u8>>();
     // Ophalen loopt vooruit op het afspelen, zodat er weinig pauze tussen stukken zit.

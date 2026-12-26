@@ -431,7 +431,13 @@ mod tests {
 
     /// Deze tests gaan over de stand die commando's aan de zinnen herkent.
     fn cfg() -> Config {
-        Config { command_detection: CommandDetection::Phrases, ..Config::default() }
+        let mut c = Config { command_detection: CommandDetection::Phrases, ..Config::default() };
+        // Deze woorden gebruiken de tests; zet ze expliciet, zodat ze niet van de standaardinstellingen afhangen.
+        c.send_word = "send message".into();
+        c.stop_word = "stop dictation".into();
+        c.write_words = "write, schrijf".into();
+        c.commands[1].phrase = "select all".into();
+        c
     }
 
     #[test]

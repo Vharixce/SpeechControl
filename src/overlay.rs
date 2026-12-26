@@ -99,6 +99,10 @@ unsafe fn run() {
                 let r = e.rect;
                 vision::draw_box_ex(&mut canvas, r.0 - origin.0, r.1 - origin.1, r.2, r.3, i + 1, vision::source_color(e.source), 2, 2);
             }
+            // 67% doorzichtig (was 0%): het alfakanaal van alles wat getekend is naar 33% (255 -> 84)
+            for p in canvas.pixels_mut() {
+                p.0[3] = (p.0[3] as u16 * 33 / 100) as u8;
+            }
             COUNT.store(els.len(), Ordering::Relaxed);
             present(hwnd, &canvas, origin);
             if !shown {

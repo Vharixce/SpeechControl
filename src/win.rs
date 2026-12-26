@@ -231,6 +231,38 @@ pub fn stop_sound() {
     }
 }
 
+/// Zet "Start met Windows" aan of uit: schrijft (of verwijdert) de Run-sleutel in de registry,
+/// zodat SpeechControl mee start en de wake-zin ("start speechcontrol") altijd werkt.
+pub fn set_autostart(on: bool) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
+    };
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0".encode_utf16().collect();
+    let name: Vec<u16> = "SpeechControl\0".encode_utf16().collect();
+    unsafe {
+        let mut key: HKEY = std::ptr::null_mut();
+        let r = RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut key);
+        if r != ERROR_SUCCESS {
+            return Err(format!("Cannot open the Run key in the registry (error {r})"));
+        }
+        let r = if on {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let mut path: Vec<u16> = exe.to_string_lossy().encode_utf16().collect();
+            path.push(0);
+            RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, path.as_ptr() as *const u8, (path.len() * 2) as u32)
+        } else {
+            RegDeleteValueW(key, name.as_ptr())
+        };
+        RegCloseKey(key);
+        // Bij uitzetten is "bestond niet" geen fout
+        if r != ERROR_SUCCESS && !(r == ERROR_FILE_NOT_FOUND && !on) {
+            return Err(format!("Cannot change the Run key in the registry (error {r})"));
+        }
+    }
+    Ok(())
+}
+
 /// Lokale datum+tijd: ("2026-12-24 20:50:01", "2026-12-24_20-50-01").
 pub fn local_stamp() -> (String, String) {
     let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };

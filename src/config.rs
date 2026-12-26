@@ -16,7 +16,6 @@ pub enum TalkLevel {
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SttProvider {
     Mistral,
-    OpenAI,
     /// Elke OpenAI-compatibele server (bijv. een lokale Whisper-server).
     Custom,
 }
@@ -65,14 +64,11 @@ pub enum TtsProvider {
     /// Ingebouwde Windows-stemmen: gratis en offline.
     Windows,
     Mistral,
-    OpenAI,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VisionProvider {
     Mistral,
-    OpenAI,
-    Claude,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -134,12 +130,10 @@ pub struct Config {
     // --- Spraak naar tekst ---
     pub stt_provider: SttProvider,
     pub mistral_key: String,
-    pub openai_key: String,
     pub custom_key: String,
     pub custom_base_url: String,
     pub mistral_stt_model: String,
     pub mistral_realtime_model: String,
-    pub openai_stt_model: String,
     pub custom_stt_model: String,
     /// Taalcode zoals "nl" of "en". Leeg = automatisch herkennen.
     pub language: String,
@@ -154,6 +148,12 @@ pub struct Config {
     pub hotkey_read: String,
     pub beeps: bool,
     pub always_on_top: bool,
+    /// Continu luisteren naar de wake-zin (bijv. "start speechcontrol") en dan starten met dicteren.
+    pub always_listening: bool,
+    /// De zin die het dicteren start als `always_listening` aan staat (komma-gescheiden alternatieven).
+    pub wake_phrase: String,
+    /// SpeechControl automatisch starten als Windows start (zodat de wake-zin altijd werkt).
+    pub start_with_windows: bool,
 
     // --- Audio ---
     pub input_device: String,
@@ -188,17 +188,12 @@ pub struct Config {
     pub tts_rate: f32,
     pub mistral_tts_model: String,
     pub mistral_voice: String,
-    pub openai_tts_model: String,
-    pub openai_voice: String,
 
     // --- AI click (screenshot + vision model) ---
     /// Woorden waarna je zegt waarop geklikt moet worden, bijv. "click on, klik op".
     pub ai_click_words: String,
     pub vision_provider: VisionProvider,
     pub mistral_vision_model: String,
-    pub openai_vision_model: String,
-    pub claude_key: String,
-    pub claude_vision_model: String,
     /// Na het klikken een tweede screenshot maken en laten controleren.
     pub ai_verify: bool,
     /// Bij een mislukte controle nog één keer proberen.
@@ -216,6 +211,8 @@ pub struct Config {
     /// Woorden aan het begin van een zin die de rest als agent-taak behandelen.
     pub agent_words: String,
     pub agent_max_steps: u32,
+    /// Zo lang (in seconden) mag het zoeken naar een element op het scherm duren; daarna geeft de agent het op.
+    pub find_timeout_s: u32,
     /// Vraag toestemming voor versturen/verwijderen/kopen.
     pub agent_confirm: bool,
     /// Oud (t/m versie 3): resultaat voorlezen. Vervangen door `talk`; alleen nog voor `migrate`.
@@ -257,33 +254,34 @@ impl Default for Config {
         Self {
             stt_provider: SttProvider::Mistral,
             mistral_key: String::new(),
-            openai_key: String::new(),
             custom_key: String::new(),
             custom_base_url: "http://localhost:8000/v1".into(),
             mistral_stt_model: "voxtral-small-transcribe-3".into(),
             mistral_realtime_model: "voxtral-mini-transcribe-realtime-3".into(),
-            openai_stt_model: "gpt-4o-transcribe".into(),
             custom_stt_model: "whisper-1".into(),
             language: String::new(),
             context_words: String::new(),
-            mode: Mode::Batch,
+            mode: Mode::LivePause,
             hotkey_dictate: "ctrl+alt+h".into(),
             push_to_talk: false,
             hotkey_read: "ctrl+alt+j".into(),
             beeps: true,
             always_on_top: false,
+            always_listening: false,
+            wake_phrase: "start speechcontrol".into(),
+            start_with_windows: false,
             input_device: String::new(),
-            auto_stop_silence_s: 0.0,
-            pause_ms: 800,
+            auto_stop_silence_s: 15.0,
+            pause_ms: 1500,
             vad_threshold: 0.012,
             insert_method: InsertMethod::Type,
             insert_target: InsertTarget::UnderMouse,
             trailing_space: false,
-            send_word: "send message".into(),
+            send_word: "send".into(),
             send_keys: "enter".into(),
-            stop_word: "stop dictation".into(),
+            stop_word: "stop speech control".into(),
             command_words: "command, commando".into(),
-            write_words: "write, schrijf".into(),
+            write_words: "type".into(),
             command_detection: CommandDetection::Commands,
             unknown_command_to_agent: true,
             commands: vec![
@@ -294,8 +292,13 @@ impl Default for Config {
                 },
                 VoiceCommand {
                     enabled: true,
-                    phrase: "select all".into(),
+                    phrase: "select everything".into(),
                     steps: vec![Step::Keys { keys: "ctrl+a".into() }],
+                },
+                VoiceCommand {
+                    enabled: true,
+                    phrase: "backspace".into(),
+                    steps: vec![Step::Keys { keys: "backspace".into() }],
                 },
             ],
             tts_provider: TtsProvider::Windows,
@@ -303,14 +306,9 @@ impl Default for Config {
             tts_rate: 1.0,
             mistral_tts_model: "voxtral-mini-tts-3-0".into(),
             mistral_voice: "voice_3145".into(),
-            openai_tts_model: "gpt-4o-mini-tts".into(),
-            openai_voice: "alloy".into(),
             ai_click_words: "click on, klik op".into(),
             vision_provider: VisionProvider::Mistral,
             mistral_vision_model: "mistral-large-latest".into(),
-            openai_vision_model: "gpt-4.1".into(),
-            claude_key: String::new(),
-            claude_vision_model: "claude-sonnet-5-6".into(),
             ai_verify: true,
             ai_retry: true,
             // Getest 2026-12-25: mistral-5-flash koos 14/14 vakken goed in ~1,3 s (large: 14/14 in ~3,7 s,
@@ -322,6 +320,7 @@ impl Default for Config {
             hotkey_agent: "ctrl+alt+k".into(),
             agent_words: "hey computer, hé computer, hee computer".into(),
             agent_max_steps: 15,
+            find_timeout_s: 10,
             agent_confirm: true,
             agent_speak: true,
             talk: TalkLevel::All,
@@ -367,7 +366,18 @@ impl Config {
     pub fn load() -> Self {
         match std::fs::read_to_string(config_path()) {
             Ok(s) => {
-                let mut c: Config = serde_json::from_str(&s).unwrap_or_default();
+                // Oude bestanden kunnen providers noemen die er niet meer zijn (OpenAI/Claude);
+                // die zet je om naar Mistral, anders is het hele bestand onleesbaar.
+                let mut v: serde_json::Value = serde_json::from_str(&s).unwrap_or(serde_json::Value::Null);
+                if let Some(obj) = v.as_object_mut() {
+                    for key in ["stt_provider", "tts_provider", "vision_provider"] {
+                        let old = obj.get(key).and_then(|v| v.as_str()).unwrap_or("");
+                        if matches!(old, "OpenAI" | "Claude") {
+                            obj.insert(key.to_string(), serde_json::Value::String("Mistral".into()));
+                        }
+                    }
+                }
+                let mut c: Config = serde_json::from_value(v).unwrap_or_default();
                 c.migrate();
                 c
             }
@@ -440,11 +450,6 @@ impl Config {
                 "https://api.mistral.ai/v1".into(),
                 self.mistral_key.trim().into(),
                 self.mistral_stt_model.trim().into(),
-            ),
-            SttProvider::OpenAI => (
-                "https://api.openai.com/v1".into(),
-                self.openai_key.trim().into(),
-                self.openai_stt_model.trim().into(),
             ),
             SttProvider::Custom => (
                 self.custom_base_url.trim().trim_end_matches('/').into(),

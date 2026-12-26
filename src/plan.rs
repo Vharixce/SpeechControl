@@ -15,6 +15,9 @@ use serde_json::Value;
 const WRITE: &str = "write, type, schrijf, typ, schreib, schreibe, tippe, ecris, ecrivez, escribe, escriba, scrivi, escreve, escreva, digite, \
                      napisz, skriv, skriva, yaz, напиши, 書いて, 写";
 
+/// Zo zet je de schrijfmodus uit: die blijft aan staan tot je dit zegt.
+const STOP_TYPING: &str = "stop typing, stop met typen";
+
 /// Woorden aan het begin van een zinsdeel die niets veranderen aan de opdracht. Langste eerst.
 const FILLER: &[&[&str]] = &[
     &["i", "want", "you", "to"], &["i", "want", "to"], &["ik", "wil", "dat", "je"], &["i", "would", "like", "you", "to"],
@@ -50,13 +53,14 @@ struct Ctx<'a> {
     tok: Vec<Tok>,
     trig: Vec<Trigger>,
     write: Vec<Vec<String>>,
+    stop_typing: Vec<Vec<String>>,
 }
 
 impl<'a> Ctx<'a> {
     fn new(text: &'a str, cfg: &'a Config) -> Self {
         let mut write = alternatives(&cfg.write_words);
         write.extend(alternatives(WRITE));
-        Self { text, tok: tokenize(text), trig: triggers(cfg), write }
+        Self { text, tok: tokenize(text), trig: triggers(cfg), write, stop_typing: alternatives(STOP_TYPING) }
     }
 
     fn words(&self, a: usize, b: usize) -> Vec<&str> {
@@ -116,6 +120,19 @@ impl<'a> Ctx<'a> {
 
     fn write_at(&self, i: usize) -> Option<usize> {
         self.write.iter().filter(|w| words_at(&self.tok, i, w)).map(|w| w.len()).max()
+    }
+
+    /// Staat "stop typing" op woord `i` en eindigt de zin daar de claus (einde, leesteken of voegwoord erna)?
+    fn stop_typing_at(&self, i: usize) -> Option<usize> {
+        self.stop_typing.iter().find(|w| self.phrase_ends_clause(i, w)).map(|w| w.len())
+    }
+
+    /// Staat de zin op woord `i` en eindigt die daar de claus (einde van de tekst, leesteken of voegwoord erna)?
+    fn phrase_ends_clause(&self, i: usize, w: &[String]) -> bool {
+        words_at(&self.tok, i, w) && {
+            let e = i + w.len();
+            e == self.tok.len() || self.punct(e) != Edge::None || self.joins(e)
+        }
     }
 
     /// Einde van het zinsdeel dat bij woord `i` begint.
@@ -190,6 +207,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// Letterlijke tekst vanaf woord `i`. Een opdracht aan het eind ("..., and then press enter") hoort er niet bij.
+    /// De schrijfmodus blijft daarna aan staan, tot "stop typing".
     fn literal(&self, i: usize) -> (Vec<Piece>, Carry) {
         let n = self.tok.len();
         if i >= n {
@@ -197,9 +215,20 @@ impl<'a> Ctx<'a> {
         }
         let mut stop = n;
         let mut after = (vec![], Carry::None);
+        let mut stopped_typing = false;
         for j in i + 1..n {
             if self.edge(j) == Edge::None || self.joins(j) || self.skip_filler(j) != j || self.write_at(j).is_some() {
                 continue;
+            }
+            // "stop typing" midden in de tekst: de tekst stopt hier en de schrijfmodus gaat uit.
+            if let Some(m) = self.stop_typing_at(j) {
+                stopped_typing = true;
+                stop = j;
+                while self.joins(stop - 1) && stop - 1 > i {
+                    stop -= 1;
+                }
+                after = self.sequence(j + m, false).unwrap_or((vec![], Carry::None));
+                break;
             }
             if let Some(r) = self.sequence(j, true) {
                 stop = j;
@@ -216,7 +245,9 @@ impl<'a> Ctx<'a> {
         let raw = &self.text[from..if stop < n { self.tok[stop].0 } else { self.text.len() }];
         let mut out = vec![Piece::Text(without_period(clean_literal(raw)))];
         out.extend(after.0);
-        (out, after.1)
+        // Blijf in de schrijfmodus tot "stop typing"; een eigen vervolg (bijv. een nieuw schrijfwoord) gaat voor.
+        let carry = if stopped_typing || after.1 != Carry::None { after.1 } else { Carry::Write };
+        (out, carry)
     }
 }
 
@@ -243,11 +274,36 @@ pub fn parse(text: &str, cfg: &Config, carry: Carry, writing: Option<&str>, ask:
 
     let mut out = Vec::new();
     let mut next = Carry::None;
+    // Het stopwoord moet ook in de schrijfmodus werken, anders zit je erin gevangen.
+    let stop_word = alternatives(&cfg.stop_word);
     for (k, s, e) in segs {
         let part = text[s..e].trim_start_matches(|c: char| " ,;:-–.!?".contains(c)).trim_end();
         if tokenize(part).is_empty() {
             next = k;
             continue;
+        }
+        if k == Carry::Write {
+            let c = Ctx::new(part, cfg);
+            let i = c.skip_filler(0);
+            // "stop typing" aan het begin: de schrijfmodus uit; wat erna komt is weer gewone spraak.
+            if let Some(n) = c.stop_typing_at(i) {
+                let rest = part[c.tok[i + n - 1].1..].trim();
+                if tokenize(rest).is_empty() {
+                    next = Carry::None;
+                    continue;
+                }
+                let (p, c2) = segment(rest, cfg, false, writing, ask);
+                out.extend(p);
+                next = c2;
+                continue;
+            }
+            // Het stopwoord ("stop speech control") werkt ook midden in de schrijfmodus.
+            if stop_word.iter().any(|w| c.phrase_ends_clause(i, w)) {
+                let (p, c2) = segment(part, cfg, false, writing, ask);
+                out.extend(p);
+                next = c2;
+                continue;
+            }
         }
         let (p, c) = if k == Carry::Write { write_all(part, cfg) } else { segment(part, cfg, k == Carry::Command, writing, ask) };
         out.extend(p);
@@ -508,6 +564,8 @@ mod tests {
         c.send_word = "send, verstuur".into();
         c.stop_word = "stop dictating".into();
         c.commands[1].phrase = "select everything".into();
+        // Zonder de standaard "backspace"-macro, zodat deze tests de directe toetsherkenning testen.
+        c.commands.truncate(2);
         c
     }
 
@@ -665,6 +723,28 @@ mod tests {
         assert_eq!(parse("feet pictures, press enter", &cfg(), carry, None, &mut no).0, vec![t("feet pictures"), k("enter")]);
         let (p, carry) = parse("Commando.", &cfg(), Carry::None, None, &mut no);
         assert_eq!((p, carry), (vec![], Carry::Command));
+    }
+
+    #[test]
+    fn typing_stays_on_until_stop_typing() {
+        let mut no = |_: &str| -> Option<String> { panic!("asked the AI") };
+        // "type" zet de schrijfmodus aan; die blijft aan staan over pauzes heen.
+        let (p, carry) = parse("Type hello.", &cfg(), Carry::None, None, &mut no);
+        assert_eq!((p, carry), (vec![t("hello")], Carry::Write));
+        let (p, carry) = parse("How are you.", &cfg(), carry, None, &mut no);
+        assert_eq!((p, carry), (vec![t("How are you")], Carry::Write));
+        // "stop typing" zet de modus uit, zonder iets te typen.
+        let (p, carry) = parse("Stop typing.", &cfg(), carry, None, &mut no);
+        assert_eq!((p, carry), (vec![], Carry::None));
+        // Daarna is spraak weer een commando.
+        assert_eq!(parse("Press enter.", &cfg(), carry, None, &mut no).0, vec![k("enter")]);
+        // Het stopwoord werkt ook midden in de schrijfmodus.
+        let (_, carry) = parse("Type hello.", &cfg(), Carry::None, None, &mut no);
+        assert_eq!(carry, Carry::Write);
+        assert_eq!(parse("Stop dictating.", &cfg(), carry, None, &mut no).0, vec![Piece::Stop]);
+        // "stop typing" midden in één stuk tekst.
+        let (p, carry) = parse("Type hello. Stop typing.", &cfg(), Carry::None, None, &mut no);
+        assert_eq!((p, carry), (vec![t("hello")], Carry::None));
     }
 
     #[test]

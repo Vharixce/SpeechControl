@@ -1,4 +1,4 @@
-//! HTTP-aanroepen naar Mistral / OpenAI (transcriptie, modellen, stemmen, spraak).
+//! HTTP-aanroepen naar Mistral (transcriptie, modellen, stemmen, spraak).
 
 use crate::config::{Config, SttProvider, VisionProvider};
 use base64::Engine as _;
@@ -184,24 +184,17 @@ pub fn vision_with(cfg: &Config, mistral_model: Option<&str>, prompt: &str, imag
         }
     };
     match cfg.vision_provider {
-        VisionProvider::Mistral | VisionProvider::OpenAI => {
-            let mistral = cfg.vision_provider == VisionProvider::Mistral;
-            let (url, key, model) = if mistral {
-                ("https://api.mistral.ai/v1/chat/completions", cfg.mistral_key.trim(), mistral_model.unwrap_or(cfg.mistral_vision_model.trim()))
-            } else {
-                ("https://api.openai.com/v1/chat/completions", cfg.openai_key.trim(), cfg.openai_vision_model.trim())
-            };
+        VisionProvider::Mistral => {
+            let url = "https://api.mistral.ai/v1/chat/completions";
+            let key = cfg.mistral_key.trim();
+            let model = mistral_model.unwrap_or(cfg.mistral_vision_model.trim());
             if key.is_empty() {
-                return Err(format!("No {} API key entered", if mistral { "Mistral" } else { "OpenAI" }));
+                return Err("No Mistral API key entered".into());
             }
             let mut content = vec![json!({ "type": "text", "text": prompt })];
             for img in images {
                 let data = format!("data:image/jpeg;base64,{}", b64.encode(img));
-                content.push(if mistral {
-                    json!({ "type": "image_url", "image_url": data })
-                } else {
-                    json!({ "type": "image_url", "image_url": { "url": data, "detail": "high" } })
-                });
+                content.push(json!({ "type": "image_url", "image_url": data }));
             }
             let mut body = json!({
                 "model": model,
@@ -209,8 +202,8 @@ pub fn vision_with(cfg: &Config, mistral_model: Option<&str>, prompt: &str, imag
                 "response_format": { "type": "json_object" },
             });
             // Redeneermodellen (Mistral 5, Magistral) weigeren `temperature`; die krijgen kort nadenken.
-            let reasoning = mistral && is_reasoning_model(model);
-            if mistral && !reasoning {
+            let reasoning = is_reasoning_model(model);
+            if !reasoning {
                 body["temperature"] = json!(0.0);
             }
             if reasoning {
@@ -218,7 +211,7 @@ pub fn vision_with(cfg: &Config, mistral_model: Option<&str>, prompt: &str, imag
             }
             let auth = format!("Bearer {key}");
             let mut r = post_retry(&|| agent().post(url).header("Authorization", &auth), &body);
-            if mistral && !reasoning && r.as_ref().is_err_and(|e| e.contains("reasoning_effort")) {
+            if !reasoning && r.as_ref().is_err_and(|e| e.contains("reasoning_effort")) {
                 // Onbekend redeneermodel: onthouden en opnieuw zonder temperature.
                 REASONING.lock().unwrap().push(model.to_string());
                 if let Some(o) = body.as_object_mut() {
@@ -229,34 +222,6 @@ pub fn vision_with(cfg: &Config, mistral_model: Option<&str>, prompt: &str, imag
             }
             let v = r?;
             Ok(text_of(v.pointer("/choices/0/message/content").unwrap_or(&Value::Null)))
-        }
-        VisionProvider::Claude => {
-            let key = cfg.claude_key.trim();
-            if key.is_empty() {
-                return Err("No Claude API key entered (AI click tab)".into());
-            }
-            let mut content: Vec<Value> = images
-                .iter()
-                .map(|img| {
-                    json!({ "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": b64.encode(img) } })
-                })
-                .collect();
-            content.push(json!({ "type": "text", "text": prompt }));
-            let body = json!({
-                "model": cfg.claude_vision_model.trim(),
-                "max_tokens": 600,
-                "messages": [{ "role": "user", "content": content }],
-            });
-            let v = post_retry(
-                &|| {
-                    agent()
-                        .post("https://api.anthropic.com/v1/messages")
-                        .header("x-api-key", key)
-                        .header("anthropic-version", "2023-06-01")
-                },
-                &body,
-            )?;
-            Ok(text_of(v.get("content").unwrap_or(&Value::Null)))
         }
     }
 }
@@ -351,28 +316,6 @@ pub fn mistral_speech(cfg: &Config, text: &str) -> Result<Vec<u8>, String> {
     let v = read_json(check(resp)?)?;
     let b64 = v.get("audio_data").and_then(|a| a.as_str()).ok_or("No audio in response")?;
     base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| e.to_string())
-}
-
-/// OpenAI spraak (TTS). Geeft WAV-bytes terug.
-pub fn openai_speech(cfg: &Config, text: &str) -> Result<Vec<u8>, String> {
-    let key = cfg.openai_key.trim();
-    if key.is_empty() {
-        return Err("No OpenAI API key entered".into());
-    }
-    let body = json!({
-        "model": cfg.openai_tts_model.trim(),
-        "input": text,
-        "voice": cfg.openai_voice.trim(),
-        "response_format": "wav",
-    });
-    let mut resp = check(
-        agent()
-            .post("https://api.openai.com/v1/audio/speech")
-            .header("Authorization", format!("Bearer {key}"))
-            .send_json(&body)
-            .map_err(|e| format!("Connection failed: {e}"))?,
-    )?;
-    resp.body_mut().with_config().limit(200 * 1024 * 1024).read_to_vec().map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

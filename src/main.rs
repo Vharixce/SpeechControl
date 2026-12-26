@@ -21,6 +21,7 @@ mod talk;
 mod uia;
 mod ui;
 mod vision;
+mod wake;
 mod win;
 
 use std::sync::Arc;
@@ -34,6 +35,7 @@ fn main() -> eframe::Result {
     let shared = Arc::new(engine::Shared::default());
     *shared.cfg.write().unwrap() = config::Config::load();
     let tx = engine::start(shared.clone());
+    wake::start(shared.clone(), tx.clone());
     panel::start(shared.clone());
 
     let options = eframe::NativeOptions {

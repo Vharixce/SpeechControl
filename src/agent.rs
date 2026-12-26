@@ -7,7 +7,7 @@ use crate::{api, detect, history, input, vision, win};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use xcap::image::{RgbaImage, imageops};
 
 /// Breedte waarop screenshots naar het model gaan.
@@ -233,9 +233,19 @@ fn ai_click_inner(
                 (shot, els)
             }
         };
-        let hit = locate_with(cfg, &shot, &els, true, &target, &feedback, hid, attempt)?;
+        let deadline = Instant::now() + Duration::from_secs(cfg.find_timeout_s.max(1) as u64);
+        let hit = locate_with(cfg, &shot, &els, true, &target, &feedback, hid, attempt, deadline)?;
         if stopped() {
             return Err(STOPPED.into());
+        }
+        // Zoeken duurde te lang zonder resultaat: opgeven in plaats van eind doorgaan met zoomen en raden
+        if hit.is_none() && Instant::now() >= deadline {
+            let t = short(instruction, 90);
+            let t = t.trim_end_matches('.');
+            return Err(l.pick(
+                &format!("Ik kon \"{t}\" niet binnen {} seconden vinden, dus ik geef het op.", cfg.find_timeout_s),
+                &format!("I couldn't find \"{t}\" within {} seconds, so I give up.", cfg.find_timeout_s),
+            ).into());
         }
         // Niet gevonden, of alleen een gok: vraag het in plaats van zomaar ergens op te klikken
         let question = match &hit {
@@ -560,8 +570,18 @@ fn agent_loop(cfg: &Config, task: &str, host: &dyn Host, hid: u64) -> Result<Str
                     (x - shot.origin.0, y - shot.origin.1)
                 } else {
                     // Geen vak gekozen: verder zoeken (raster, inzoomen); de vakkenlijst is al bekeken.
-                    match locate_with(cfg, &shot, &els, !with_marks, &target, "", hid, step)? {
+                    let deadline = Instant::now() + Duration::from_secs(cfg.find_timeout_s.max(1) as u64);
+                    match locate_with(cfg, &shot, &els, !with_marks, &target, "", hid, step, deadline)? {
                         Some(hit) => hit.at,
+                        None if Instant::now() >= deadline => {
+                            // Binnen de tijd niets gevonden: de taak opgeven
+                            let t = short(&target, 90);
+                            let t = t.trim_end_matches('.');
+                            return Err(l.pick(
+                                &format!("Ik kon \"{t}\" niet binnen {} seconden vinden, dus ik stop.", cfg.find_timeout_s),
+                                &format!("I couldn't find \"{t}\" within {} seconds, so I'm stopping.", cfg.find_timeout_s),
+                            ).into());
+                        }
                         None => {
                             host.tell(&format!("{} {}. {}", l.pick("Ik kan dit niet vinden:", "I can't find this:"),
                                 short(&target, 90).trim_end_matches('.'), l.pick("Ik zoek een andere manier.", "I'll look for another way.")));
@@ -875,7 +895,8 @@ fn locate(
     attempt: u32,
 ) -> Result<Option<Hit>, String> {
     let els = detect::screen_elements(&shot.img, shot.origin, cfg.screen_ocr);
-    locate_with(cfg, shot, &els, true, instruction, feedback, hid, attempt)
+    let deadline = Instant::now() + Duration::from_secs(cfg.find_timeout_s.max(1) as u64);
+    locate_with(cfg, shot, &els, true, instruction, feedback, hid, attempt, deadline)
 }
 
 /// Zoals `locate`, met de vakken al gevonden. `try_marks` = eerst uit de vakken van het hele scherm kiezen.
@@ -889,11 +910,19 @@ fn locate_with(
     feedback: &str,
     hid: u64,
     attempt: u32,
+    // Uiterlijk tijdstip waarop het zoeken moet stoppen; de aanroeper geeft het dan op.
+    deadline: Instant,
 ) -> Result<Option<Hit>, String> {
     if try_marks {
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
         if let Some(hit) = screen_pick(cfg, shot, els, instruction, feedback, hid, attempt)? {
             return Ok(Some(hit));
         }
+    }
+    if Instant::now() >= deadline {
+        return Ok(None);
     }
     let full = (0, 0, shot.img.width() as i32, shot.img.height() as i32);
     let Some((cell, element, ov)) = grid_pick(cfg, shot, full, 12, 8, instruction, feedback, false)? else {
@@ -902,6 +931,9 @@ fn locate_with(
     history::add_image(hid, &format!("Attempt {attempt}: grid 1"), &ov);
     let target = if element.is_empty() { instruction.to_string() } else { format!("{instruction} ({element})") };
     if cfg.screen_ocr {
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
         if let Some(hit) = zoom_pick(cfg, shot, around(shot, cell, 1.0), els, &target, feedback, hid, attempt)? {
             return Ok(Some(hit));
         }
@@ -909,6 +941,9 @@ fn locate_with(
     let mut best = cell;
     // Verder inzoomen rond de gekozen cel
     for (stage, (cols, rows)) in [(2, (8u32, 6u32)), (3, (6, 5))] {
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
         let region = around(shot, best, 1.0);
         match grid_pick(cfg, shot, region, cols, rows, &target, "", true)? {
             Some((c, _, ov)) => {
@@ -1195,7 +1230,7 @@ mod tests {
                 ms_first += e1;
                 let (r, how) = match r1 {
                     Ok(Some(hit)) => (Ok(Some(hit)), "boxes"),
-                    Ok(None) => (locate_with(&cfg, &shot, &els, false, t, "", 0, 1), "fallback"),
+                    Ok(None) => (locate_with(&cfg, &shot, &els, false, t, "", 0, 1, std::time::Instant::now() + Duration::from_secs(60)), "fallback"),
                     Err(e) => (Err(e), "error"),
                 };
                 let total = t0.elapsed().as_millis();

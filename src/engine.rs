@@ -3,7 +3,7 @@
 
 use crate::audio::{self, Recorder, SAMPLE_RATE};
 use crate::commands::{self, Carry, Piece};
-use crate::config::{CommandDetection, Config, Mode, VisionProvider};
+use crate::config::{CommandDetection, Config, Mode};
 use crate::direct::How;
 use crate::realtime::{self, RtAudio};
 use crate::speech::{self, SpeechCmd};
@@ -696,7 +696,7 @@ fn output_worker(shared: Arc<Shared>, rx: Receiver<OutJob>, cmd_tx: Sender<Cmd>)
                 shared.repaint();
                 let model = Some(cfg.mistral_command_model.trim()).filter(|m| !m.is_empty()).or(cfg.check_model());
                 let mut r = api::vision_with(&cfg, model, q, &[]);
-                if r.is_err() && cfg.vision_provider == VisionProvider::Mistral && model != cfg.check_model() {
+                if r.is_err() && model != cfg.check_model() {
                     r = api::vision_with(&cfg, cfg.check_model(), q, &[]);
                 }
                 shared.pending.fetch_sub(1, Ordering::SeqCst);
@@ -706,6 +706,9 @@ fn output_worker(shared: Arc<Shared>, rx: Receiver<OutJob>, cmd_tx: Sender<Cmd>)
         } else {
             commands::parse_from(&text, &cfg, carry, &mut |seg, occ| judge(&shared, &cfg, seg, occ))
         };
+        if carry == Carry::Write && next == Carry::None {
+            shared.log("Writing mode off – say \"type\" to start typing again".into());
+        }
         carry = next;
         match carry {
             Carry::Command => shared.log("Waiting for the command…".into()),
@@ -812,7 +815,7 @@ pub fn run_pieces(shared: &Arc<Shared>, cfg: &Config, pieces: Vec<Piece>) {
                 Ok(())
             }
             Piece::Ignored(what) => {
-                shared.note(format!("Not a command, so nothing done: \"{}\". Say \"write …\" to type.", talk::short(&what, 60)));
+                shared.note(format!("Not a command, so nothing done: \"{}\". Say \"type …\" to type.", talk::short(&what, 60)));
                 Ok(())
             }
             Piece::Agent(task) => {
