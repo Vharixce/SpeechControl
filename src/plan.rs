@@ -6,7 +6,7 @@
 //! 3. Is iets geen opdracht ("oh my god"), dan gebeurt er niets; het wordt zeker niet getypt.
 
 use crate::commands::{Carry, Kind, Piece, Trigger, alternatives, clean_before, clean_instruction, clean_literal, tokenize, triggers, words_at};
-use crate::config::{Config, STOP_TYPING};
+use crate::config::{CommandDetection, Config, STOP_TYPING};
 use crate::direct::{self, How};
 use crate::{input, talk};
 use serde_json::Value;
@@ -14,6 +14,8 @@ use serde_json::Value;
 /// Schrijfwoorden die altijd werken, naast die uit de instellingen.
 const WRITE: &str = "write, type, schrijf, typ, schreib, schreibe, tippe, ecris, ecrivez, escribe, escriba, scrivi, escreve, escreva, digite, \
                      napisz, skriv, skriva, yaz, напиши, 書いて, 写";
+/// Varianten van "type" die nooit als verzoek om nieuwe inhoud worden uitgelegd.
+const LITERAL_TYPE: &[&str] = &["type", "typ", "tippe", "digite"];
 
 /// Woorden aan het begin van een zinsdeel die niets veranderen aan de opdracht. Langste eerst.
 const FILLER: &[&[&str]] = &[
@@ -50,14 +52,24 @@ struct Ctx<'a> {
     tok: Vec<Tok>,
     trig: Vec<Trigger>,
     write: Vec<Vec<String>>,
+    /// Expliciet ingestelde schrijfwoorden blijven altijd letterlijk.
+    literal_write: Vec<Vec<String>>,
     stop_typing: Vec<Vec<String>>,
 }
 
 impl<'a> Ctx<'a> {
     fn new(text: &'a str, cfg: &'a Config) -> Self {
-        let mut write = alternatives(&cfg.write_words);
+        let literal_write = alternatives(&cfg.write_words);
+        let mut write = literal_write.clone();
         write.extend(alternatives(WRITE));
-        Self { text, tok: tokenize(text), trig: triggers(cfg), write, stop_typing: alternatives(STOP_TYPING) }
+        Self {
+            text,
+            tok: tokenize(text),
+            trig: triggers(cfg),
+            write,
+            literal_write,
+            stop_typing: alternatives(STOP_TYPING),
+        }
     }
 
     fn words(&self, a: usize, b: usize) -> Vec<&str> {
@@ -117,6 +129,14 @@ impl<'a> Ctx<'a> {
 
     fn write_at(&self, i: usize) -> Option<usize> {
         self.write.iter().filter(|w| words_at(&self.tok, i, w)).map(|w| w.len()).max()
+    }
+
+    /// Ingebouwde schrijfwoorden zoals "write" en "schrijf" mogen ook een verzoek om
+    /// nieuwe tekst betekenen. "type" en expliciet ingestelde woorden blijven letterlijk.
+    fn ambiguous_write_at(&self, i: usize) -> Option<usize> {
+        let n = self.write_at(i)?;
+        let configured = self.literal_write.iter().any(|w| words_at(&self.tok, i, w));
+        (!configured && !self.is(i, LITERAL_TYPE)).then_some(n)
     }
 
     /// Staat "stop typing" op woord `i` aan een clausgrens en eindigt de zin daar de claus?
@@ -282,7 +302,14 @@ impl<'a> Ctx<'a> {
         // Leestekens voor het eerste woord horen erbij als ze iets betekenen, zoals een aanhalingsteken of haakje
         let from = if start == i { self.tok[i - 1].1 } else { self.tok[start].0 };
         let raw = &self.text[from..if stop < n { self.tok[stop].0 } else { self.text.len() }];
-        let mut out = vec![Piece::Text(without_period(clean_literal(raw)))];
+        // Leestekens aan het einde van een tekstdeel zijn dicteertekst en blijven staan.
+        // Vóór een aansluitend commando zijn het scheidingstekens en die blijven weg.
+        let text = if stop < n {
+            without_period(clean_literal(raw))
+        } else {
+            raw.trim_start_matches(|c: char| ",;:-".contains(c) || c.is_whitespace()).trim_end().to_string()
+        };
+        let mut out = vec![Piece::Text(text)];
         out.extend(after.0);
         // Blijf in de schrijfmodus; een eigen vervolg (bijv. een nieuw schrijfwoord) gaat voor.
         let carry = if after.1 != Carry::None { after.1 } else { Carry::Write };
@@ -290,8 +317,43 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// In de gespreksmodus gaat de volledige zin naar Chat. Alleen een los stopzinsdeel
+/// wordt eruit gehaald; tekst erna wordt net als bij andere modi genegeerd.
+pub fn conversation(text: &str, cfg: &Config) -> Vec<Piece> {
+    let c = Ctx::new(text, cfg);
+    for i in 0..c.tok.len() {
+        if !c.clausedge(i) && (i == 0 || !c.joins(i - 1)) {
+            continue;
+        }
+        let end = c.clause_end(i);
+        let part = &text[c.tok[i].0..c.tok[end - 1].1];
+        let configured = c.trig.iter().any(|(w, k)| {
+            matches!(k, Kind::Piece(Piece::Stop)) && c.phrase_ends_clause(i, w)
+        });
+        if !configured && !talk::is_stop(part) {
+            continue;
+        }
+        let mut out = Vec::new();
+        let mut prefix = i;
+        while prefix > 0 && c.joins(prefix - 1) {
+            prefix -= 1;
+        }
+        let before = text[..c.tok[prefix].0].trim();
+        if !before.is_empty() {
+            out.push(Piece::Chat(before.to_string()));
+        }
+        out.push(if configured { Piece::Stop } else { Piece::Agent(part.to_string()) });
+        return out;
+    }
+    let text = text.trim();
+    if text.is_empty() { Vec::new() } else { vec![Piece::Chat(text.to_string())] }
+}
+
 /// Ontleed een stuk herkende tekst. `writing`: tekst die net (hooguit een paar tellen geleden) gedicteerd is.
 pub fn parse(text: &str, cfg: &Config, carry: Carry, writing: Option<&str>, ask: &mut Ask) -> (Vec<Piece>, Carry) {
+    if cfg.command_detection == CommandDetection::Conversation {
+        return (conversation(text, cfg), Carry::None);
+    }
     // Opsplitsen bij het commandowoord, "stop typing" en (in de schrijfmodus) het stopwoord.
     let whole = Ctx::new(text, cfg);
     let cmd = alternatives(&cfg.command_words);
@@ -384,9 +446,39 @@ fn write_all(part: &str, cfg: &Config) -> (Vec<Piece>, Carry) {
     Ctx::new(&text, cfg).literal(1)
 }
 
+/// Alleen een expliciete agenttaak van het intentmodel maakt van een dubbelzinnig
+/// schrijfwoord een verzoek om nieuwe inhoud. Al het andere blijft letterlijk.
+fn generative_write(
+    c: &Ctx,
+    start: usize,
+    text: &str,
+    pieces: &[Piece],
+    cfg: &Config,
+    forced: bool,
+    writing: Option<&str>,
+    ask: &mut Ask,
+) -> bool {
+    if writing.is_some() || pieces.len() != 1 || !matches!(&pieces[0], Piece::Text(_)) {
+        return false;
+    }
+    if c.ambiguous_write_at(c.skip_filler(start)).is_none() {
+        return false;
+    }
+    ask(&ambiguous_write_prompt(text, cfg, forced, writing))
+        .as_deref()
+        .and_then(|a| read_plan(a, text, cfg, writing.is_some()))
+        .is_some_and(|steps| steps.iter().any(|x| matches!(x, Piece::Agent(t) if !talk::is_stop(t))))
+}
+
 /// `forced`: er stond een commandowoord voor, dus het is zeker een opdracht.
 fn segment(part: &str, cfg: &Config, forced: bool, writing: Option<&str>, ask: &mut Ask) -> (Vec<Piece>, Carry) {
     let c = Ctx::new(part, cfg);
+    let configured_stop = c.trig.iter().any(|(w, k)| {
+        matches!(k, Kind::Piece(Piece::Stop)) && w.len() == c.tok.len() && words_at(&c.tok, 0, w)
+    });
+    if configured_stop {
+        return (vec![Piece::Stop], Carry::None);
+    }
     if talk::is_stop(part) || talk::is_status_question(part) {
         return (vec![Piece::Agent(part.into())], Carry::None);
     }
@@ -399,11 +491,20 @@ fn segment(part: &str, cfg: &Config, forced: bool, writing: Option<&str>, ask: &
         }
         let rest = clean_instruction(&part[c.tok[from].0..]);
         return match c.sequence(from, false) {
-            Some((p, carry)) if !talk::is_stop(&rest) && !p.is_empty() => (p, carry),
+            Some((p, carry)) if !talk::is_stop(&rest) && !p.is_empty() => {
+                if generative_write(&c, from, &rest, &p, cfg, forced, writing, ask) {
+                    (vec![Piece::Agent(rest)], Carry::None)
+                } else {
+                    (p, carry)
+                }
+            }
             _ => (vec![Piece::Agent(rest)], Carry::None),
         };
     }
     if let Some((p, carry)) = c.sequence(0, false) {
+        if generative_write(&c, 0, part, &p, cfg, forced, writing, ask) {
+            return (vec![Piece::Agent(clean_instruction(part))], Carry::None);
+        }
         if p.is_empty() && carry == Carry::None {
             return (vec![Piece::Ignored(part.into())], carry);
         }
@@ -413,13 +514,27 @@ fn segment(part: &str, cfg: &Config, forced: bool, writing: Option<&str>, ask: &
     let (head, tail) = split_tail(part, cfg, true);
     let what = clean_instruction(part);
     let agent = |t: String| if cfg.unknown_command_to_agent { Piece::Agent(t) } else { Piece::Unknown(t) };
-    let plan = ask(&prompt(head, cfg, forced, writing)).and_then(|a| read_plan(&a, head, cfg, writing.is_some()));
+    let plan = ask(&prompt(head, cfg, forced, writing))
+        .and_then(|a| read_plan(&a, head, cfg, writing.is_some()))
+        .map(|steps| {
+            if forced {
+                steps.into_iter().filter(|piece| !matches!(piece, Piece::Chat(_))).collect()
+            } else {
+                steps
+            }
+        });
     let pieces = match plan {
         None => [vec![Piece::Unknown(what)], tail].concat(),
         Some(p) if p.is_empty() && tail.is_empty() => vec![if forced { agent(what) } else { Piece::Ignored(part.into()) }],
         Some(mut p) => {
+            if p.len() == 1 && matches!(p[0], Piece::Chat(_)) {
+                p[0] = Piece::Chat(what.clone());
+            }
             p.extend(tail);
+            let has_chat = p.iter().any(|piece| matches!(piece, Piece::Chat(_)));
             match p.iter().position(|x| matches!(x, Piece::Agent(t) if !talk::is_stop(t))) {
+                // Gemengde pc- en chatstappen blijven apart en in de opgegeven volgorde.
+                Some(_) if has_chat => {}
                 // Een taak die niet als laatste komt, of de enige is: de agent krijgt de hele zin
                 Some(_) if p.ends_with(&[Piece::Stop]) => p = vec![agent(clean_instruction(head)), Piece::Stop],
                 Some(k) if k + 1 < p.len() || p.len() == 1 => p = vec![agent(what)],
@@ -482,6 +597,12 @@ fn split_tail<'t>(text: &'t str, cfg: &Config, own: bool) -> (&'t str, Vec<Piece
 
 // ---------------------------------------------------------------- de AI-vraag
 
+const AMBIGUOUS_WRITE_CONTEXT: &str = "Context: the write word in this phrase is ambiguous: it can introduce literal dictation or a request to create new content.";
+
+fn ambiguous_write_prompt(text: &str, cfg: &Config, forced: bool, writing: Option<&str>) -> String {
+    format!("{AMBIGUOUS_WRITE_CONTEXT}\n{}", prompt(text, cfg, forced, writing))
+}
+
 pub fn prompt(text: &str, cfg: &Config, forced: bool, writing: Option<&str>) -> String {
     let own: Vec<String> = cfg
         .commands
@@ -505,7 +626,23 @@ pub fn prompt(text: &str, cfg: &Config, forced: bool, writing: Option<&str>) -> 
         ),
         None => String::new(),
     };
-    let sure = if forced { "\nThe speaker explicitly said \"command\" first, so this IS a command: give at least one step.\n" } else { "" };
+    let sure = if forced { "\nThe speaker explicitly said \"command\" first, so this IS a command: give at least one computer action step.\n" } else { "" };
+    let chat_rule = if cfg.chat_questions {
+        "4. Distinguish PC actions from conversation. If the speaker wants an answer, explanation, opinion or information (including \"look up ...\" or \"tell me how ... works\"), use a chat step for that part instead of performing it on the PC, even when phrased as a command. Use recent context only to resolve references. Do NOT use chat for an explicit PC operation (open, click, press, change or send), for searching within a named app or website, or after an explicit command word. When a PC action is clear, choose it; when unsure between action and information, choose the PC action.\n\n"
+    } else {
+        ""
+    };
+    let chat_step = if cfg.chat_questions {
+        "- {\"do\":\"chat\",\"text\":\"the full informational request\"}: answer conversationally in Chat, without PC actions. Copy the request, do not answer it yourself. Use only for rule 4.\n"
+    } else {
+        ""
+    };
+    let web_task = if cfg.chat_questions { "searching within a named app or site, or explicitly operating the browser" } else { "searching the web" };
+    let task_order = if cfg.chat_questions {
+        "If a request also has a chat part, use separate ordered task and chat steps."
+    } else {
+        "If any part needs this, give ONE task step for the whole request."
+    };
     format!(
         "Someone controls their Windows computer by voice, in any language. Turn what they said into steps for the computer. \
          Speech recognition can mishear words.\n\nThey said: \"{text}\"\n{context}{sure}\n\
@@ -513,12 +650,17 @@ pub fn prompt(text: &str, cfg: &Config, forced: bool, writing: Option<&str>) -> 
          1. Assume it is a COMMAND. Naming a key, or saying press / hit / druk, is always the key itself and never text.\n\
          2. Text is typed ONLY after a write word: write, type, schrijf, typ, or that word in another language. Then copy the words after it \
          exactly as they were said, until the speaker goes back to a command (\"write see you soon and then press enter\" types \
-         \"see you soon\"). Without a write word there is never a write step, whatever they said.\n\
+         \"see you soon\"). Without a write word there is never a write step, whatever they said. EXCEPTION: an ambiguous write word \
+         can instead introduce a request to CREATE new content. If the speaker asks for a poem, story, email, essay, code, summary, \
+         ideas or similar new content, do NOT copy the request as text. Answer one task step for the full request so the agent creates \
+         the content. Examples: \"write a short poem about a fox\" and \"schrijf een kort gedicht over een vos\" are tasks; \"write hello\" \
+         and \"write see you tomorrow\" are literal write steps. \"type\" and explicitly configured write words are always literal. \
+         When unsure, choose the literal write step. This exception overrides rule 3.\n\
          3. The microphone also picks up things that are not for the computer: exclamations, laughter, single unclear words, remarks about how it \
          is going, telling what happened or what someone or something did (\"it opened a new tab\", \"hij heeft geklikt\"), explanations of what \
          a command is, names or words that say no action, stories, and talking to other people. For those answer {{\"steps\":[]}}. A sentence that \
          asks for something this computer can do (open, close, search, go to, remove, select, scroll, play, send, turn on) is a command.\n\n\
-         Possible steps:\n\
+         {chat_rule}Possible steps:\n\
          - {{\"do\":\"keys\",\"keys\":\"ctrl+a, backspace\"}}: press keys, several separated by commas. Names: ctrl shift alt win enter tab escape \
          space backspace delete up down left right home end pageup pagedown f1-f24 volumeup volumedown mute playpause next prev, letters, digits. \
          Use this for everything a common shortcut does in the window that is open now: select all, remove or clear the text (ctrl+a, backspace), \
@@ -529,11 +671,12 @@ pub fn prompt(text: &str, cfg: &Config, forced: bool, writing: Option<&str>) -> 
          - {{\"do\":\"click_here\",\"button\":\"left|right|double\"}}: click where the mouse already is\n\
          - {{\"do\":\"write\",\"after\":\"the write word they said\",\"text\":\"the exact words to type\"}}\n\
          - {{\"do\":\"send\"}}: they say to send what is already typed, nothing more\n\
-         {own}\
+         {chat_step}{own}\
          - {{\"do\":\"cancel\"}}: the computer must stop what it is doing\n\
          - {{\"do\":\"task\",\"task\":\"the full request\"}}: anything else, for an assistant that can see the screen: opening or closing programs, \
-         searching the web, sending someone a message, changing settings, everything that needs several clicks. If any part needs this, \
-         give ONE task step for the whole request.\n\n\
+         {web_task}, sending someone a message, changing settings, everything that needs several clicks, or creating new content \
+         such as a poem, story, email, code or ideas. The agent must produce requested content itself, not copy the request as text. \
+         {task_order}\n\n\
          Keep the order in which they were said. Answer with JSON only: {{\"steps\":[...]}}"
     )
 }
@@ -597,6 +740,8 @@ pub fn read_plan(answer: &str, said: &str, cfg: &Config, writing: bool) -> Optio
                 }
                 Piece::Text(if writing { clean_before(&text) } else { without_period(clean_before(&text)) })
             }
+            "chat" if cfg.chat_questions && !get("text").is_empty() => Piece::Chat(get("text")),
+            "chat" => return None,
             "send" => Piece::Send,
             "own" => {
                 // Een ongeldig of uitgeschakeld macro-nummer slaat alleen deze stap over;
@@ -629,9 +774,17 @@ mod tests {
         c
     }
 
-    /// Zonder AI: een vraag aan de AI is hier een fout.
+    /// Zonder AI: een dubbelzinnig schrijfwoord valt terug op letterlijke tekst;
+    /// elke andere onverwachte AI-vraag is een fout.
     fn local(text: &str) -> Vec<Piece> {
-        parse(text, &cfg(), Carry::None, None, &mut |_| panic!("asked the AI about {text:?}")).0
+        parse(text, &cfg(), Carry::None, None, &mut |q| {
+            if q.starts_with(AMBIGUOUS_WRITE_CONTEXT) {
+                None
+            } else {
+                panic!("asked the AI about {text:?}")
+            }
+        })
+        .0
     }
 
     /// Wat er zonder AI niet opgelost kan worden.
@@ -666,15 +819,62 @@ mod tests {
 
     #[test]
     fn write_is_typed() {
-        assert_eq!(local("Write feet pictures."), vec![t("feet pictures")]);
+        assert_eq!(local("Write feet pictures."), vec![t("feet pictures.")]);
         assert_eq!(local("Write I will be there soon."), vec![t("I will be there soon.")]);
         assert_eq!(local("Schrijf: ik verstuur het morgen."), vec![t("ik verstuur het morgen.")]);
         assert_eq!(local("Schreibe Hallo Welt"), vec![t("Hallo Welt")]);
         // Direct na het schrijfwoord is ook "press enter" tekst
         assert_eq!(local("Write press enter"), vec![t("press enter")]);
         assert_eq!(local("Write: you have to press enter to continue."), vec![t("you have to press enter to continue.")]);
-        assert_eq!(local("Write just the two words of feed pics."), vec![t("feed pics")]);
+        assert_eq!(local("Write just the two words of feed pics."), vec![t("feed pics.")]);
         assert_eq!(local("Write \"hello\""), vec![t("\"hello\"")]);
+        // Leestekens aan het einde blijven deel van de letterlijke tekst.
+        assert_eq!(local("Write wait,"), vec![t("wait,")]);
+        assert_eq!(local("Write note:"), vec![t("note:")]);
+    }
+
+    #[test]
+    fn generative_write_requests_go_to_the_agent() {
+        let generative = |text: &str| {
+            parse(text, &cfg(), Carry::None, None, &mut |q| {
+                assert!(q.starts_with(AMBIGUOUS_WRITE_CONTEXT), "wrong prompt: {q}");
+                Some(r#"{"steps":[{"do":"task","task":"create the requested content"}]}"#.into())
+            })
+            .0
+        };
+        assert_eq!(
+            generative("Write a short poem about a fox."),
+            vec![Piece::Agent("Write a short poem about a fox".into())]
+        );
+        assert_eq!(
+            generative("Schrijf een kort gedicht over een vos."),
+            vec![Piece::Agent("Schrijf een kort gedicht over een vos".into())]
+        );
+        assert_eq!(
+            generative("Hey computer, write a short poem about a fox."),
+            vec![Piece::Agent("write a short poem about a fox".into())]
+        );
+        // Zonder bruikbaar AI-antwoord blijft de oude letterlijke fallback behouden.
+        assert_eq!(local("Write a short poem about a fox."), vec![t("a short poem about a fox.")]);
+    }
+
+    #[test]
+    fn literal_write_words_bypass_the_generative_classifier() {
+        let mut no = |_: &str| -> Option<String> { panic!("literal write words may not ask the AI") };
+        for word in ["Type", "Typ", "Tippe", "Digite"] {
+            let said = format!("{word} a short poem about a fox.");
+            assert_eq!(
+                parse(&said, &cfg(), Carry::None, None, &mut no).0,
+                vec![t("a short poem about a fox.")],
+                "{said}"
+            );
+        }
+        let mut cfg = cfg();
+        cfg.write_words = "write".into();
+        assert_eq!(
+            parse("Write a short poem about a fox.", &cfg, Carry::None, None, &mut no).0,
+            vec![t("a short poem about a fox.")]
+        );
     }
 
     #[test]
@@ -685,7 +885,7 @@ mod tests {
         );
         assert_eq!(
             local("Select everything and press backspace. Then write: feet pics."),
-            vec![Piece::Command(1), k("backspace"), t("feet pics")]
+            vec![Piece::Command(1), k("backspace"), t("feet pics.")]
         );
         assert_eq!(
             local("Okay, type just the two words feet pictures and then press the enter key."),
@@ -693,13 +893,13 @@ mod tests {
         );
         assert_eq!(local("Write feed pigs and press enter."), vec![t("feed pigs"), k("enter")]);
         assert_eq!(local("Write hello, press tab, write world"), vec![t("hello"), k("tab"), t("world")]);
-        assert_eq!(local("Klik op Start en typ Notepad."), vec![c("Start"), t("Notepad")]);
+        assert_eq!(local("Klik op Start en typ Notepad."), vec![c("Start"), t("Notepad.")]);
         assert_eq!(local("Schrijf Hallo Wereld en druk dan op Enter."), vec![t("Hallo Wereld"), k("enter")]);
-        assert_eq!(local("Druk op tab en schrijf dan hallo daar."), vec![k("tab"), t("hallo daar")]);
+        assert_eq!(local("Druk op tab en schrijf dan hallo daar."), vec![k("tab"), t("hallo daar.")]);
         assert_eq!(local("Write I was taller then he was"), vec![t("I was taller then he was")]);
         assert_eq!(local("Schrijf het is groter dan enter"), vec![t("het is groter dan enter")]);
         assert_eq!(local("Write: See you tomorrow! Send."), vec![t("See you tomorrow!"), Piece::Send]);
-        assert_eq!(local("Schrijf: ik kom later. Commando verstuur."), vec![t("ik kom later"), Piece::Send]);
+        assert_eq!(local("Schrijf: ik kom later. Commando verstuur."), vec![t("ik kom later."), Piece::Send]);
         assert_eq!(local("Write hello. Stop dictating."), vec![t("hello"), Piece::Stop]);
         // Een klik in getypte tekst alleen na een nieuwe zin of "then"
         assert_eq!(local("Write go to the site, and click on the link"), vec![t("go to the site, and click on the link")]);
@@ -788,11 +988,96 @@ mod tests {
     }
 
     #[test]
+    fn informational_questions_can_go_to_chat() {
+        let mut asked = 0;
+        let pieces = parse("Can you tell me how this works?", &cfg(), Carry::None, None, &mut |q| {
+            asked += 1;
+            assert!(q.contains("\"do\":\"chat\""), "chat step missing from prompt");
+            Some(r#"{"steps":[{"do":"chat","text":"answer this question"}]}"#.into())
+        })
+        .0;
+        assert_eq!(asked, 1);
+        assert_eq!(pieces, vec![Piece::Chat("Can you tell me how this works".into())]);
+    }
+
+    #[test]
+    fn explicit_commands_never_become_chat() {
+        let pieces = parse("Command, can you tell me how this works?", &cfg(), Carry::None, None, &mut |_| {
+            Some(r#"{"steps":[{"do":"chat","text":"answer instead of acting"}]}"#.into())
+        })
+        .0;
+        assert!(matches!(pieces.as_slice(), [Piece::Agent(_)]), "{pieces:?}");
+    }
+
+    #[test]
+    fn chat_classification_can_be_disabled() {
+        let mut cfg = cfg();
+        cfg.chat_questions = false;
+        assert!(!prompt("Look up how this works", &cfg, false, None).contains("\"do\":\"chat\""));
+        assert!(read_plan(
+            r#"{"steps":[{"do":"chat","text":"answer"}]}"#,
+            "Look up how this works",
+            &cfg,
+            false,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn mixed_agent_and_chat_steps_keep_their_order() {
+        let pieces = parse("Open Discord. Can you explain how it works?", &cfg(), Carry::None, None, &mut |_| {
+            Some(r#"{"steps":[{"do":"task","task":"open Discord"},{"do":"chat","text":"explain how it works"}]}"#.into())
+        })
+        .0;
+        assert!(matches!(pieces.first(), Some(Piece::Agent(_))), "{pieces:?}");
+        assert!(matches!(pieces.get(1), Some(Piece::Chat(_))), "{pieces:?}");
+        assert_eq!(pieces.len(), 2);
+    }
+
+    #[test]
+    fn conversation_mode_never_executes_pc_actions() {
+        let mut cfg = cfg();
+        cfg.command_detection = CommandDetection::Conversation;
+        let mut no_ai = |_: &str| panic!("conversation mode must not need the intent model");
+        for said in ["Press enter.", "Type hello.", "Open Discord.", "How do I stop Discord?"] {
+            let (pieces, carry) = parse(said, &cfg, Carry::None, None, &mut no_ai);
+            assert_eq!(carry, Carry::None);
+            assert_eq!(pieces, vec![Piece::Chat(said.into())], "{said}");
+        }
+    }
+
+    #[test]
+    fn conversation_mode_preserves_mixed_stop_phrases() {
+        let mut cfg = cfg();
+        cfg.command_detection = CommandDetection::Conversation;
+        let mut no_ai = |_: &str| panic!("conversation mode must not need the intent model");
+        let pieces = parse("Open Discord. Stop task. Press enter.", &cfg, Carry::None, None, &mut no_ai).0;
+        assert_eq!(pieces.len(), 2, "text after the stop must be ignored: {pieces:?}");
+        assert!(matches!(&pieces[0], Piece::Chat(text) if text == "Open Discord."));
+        assert!(matches!(&pieces[1], Piece::Agent(text) if talk::is_stop(text)));
+
+        let pieces = parse("Open Discord and stop task and press enter", &cfg, Carry::None, None, &mut no_ai).0;
+        assert_eq!(pieces.len(), 2, "an unpunctuated joined stop must work: {pieces:?}");
+        assert!(matches!(&pieces[0], Piece::Chat(text) if text == "Open Discord"));
+        assert!(matches!(&pieces[1], Piece::Agent(text) if talk::is_stop(text)));
+
+        let pieces = parse("Press enter. Stop dictating.", &cfg, Carry::None, None, &mut no_ai).0;
+        assert!(matches!(pieces.first(), Some(Piece::Chat(_))), "{pieces:?}");
+        assert!(matches!(pieces.get(1), Some(Piece::Stop)), "{pieces:?}");
+        assert!(!pieces.iter().any(|piece| matches!(piece, Piece::Keys(_))));
+    }
+
+    #[test]
     fn stop_and_agent() {
         assert_eq!(local("Stop."), vec![Piece::Agent("Stop.".into())]);
+        assert_eq!(local("Stop task."), vec![Piece::Agent("Stop task.".into())]);
         assert_eq!(local("Ben je klaar?"), vec![Piece::Agent("Ben je klaar?".into())]);
         assert_eq!(local("Hey computer, open Spotify and play jazz."), vec![Piece::Agent("open Spotify and play jazz".into())]);
         assert_eq!(local("Oké, stop dictating."), vec![Piece::Stop]);
+        let mut cfg = cfg();
+        cfg.stop_word = "stop speech control".into();
+        let mut no = |_: &str| -> Option<String> { panic!("asked the AI") };
+        assert_eq!(parse("Stop speech control.", &cfg, Carry::None, None, &mut no).0, vec![Piece::Stop]);
     }
 
     #[test]
@@ -810,9 +1095,9 @@ mod tests {
         let mut no = |_: &str| -> Option<String> { panic!("asked the AI") };
         // "type" zet de schrijfmodus aan; die blijft aan staan over pauzes heen.
         let (p, carry) = parse("Type hello.", &cfg(), Carry::None, None, &mut no);
-        assert_eq!((p, carry), (vec![t("hello")], Carry::Write));
+        assert_eq!((p, carry), (vec![t("hello.")], Carry::Write));
         let (p, carry) = parse("How are you.", &cfg(), carry, None, &mut no);
-        assert_eq!((p, carry), (vec![t("How are you")], Carry::Write));
+        assert_eq!((p, carry), (vec![t("How are you.")], Carry::Write));
         // Een duidelijk lokaal commando wordt uitgevoerd; de schrijfmodus blijft aan.
         let (p, carry) = parse("Press enter.", &cfg(), carry, None, &mut no);
         assert_eq!((p, carry), (vec![k("enter")], Carry::Write));
@@ -827,7 +1112,7 @@ mod tests {
         assert_eq!(parse("Stop dictating.", &cfg(), carry, None, &mut no).0, vec![Piece::Stop]);
         // "stop typing" midden in één stuk tekst.
         let (p, carry) = parse("Type hello. Stop typing.", &cfg(), Carry::None, None, &mut no);
-        assert_eq!((p, carry), (vec![t("hello")], Carry::None));
+        assert_eq!((p, carry), (vec![t("hello.")], Carry::None));
         // Met een vulwoord erachter werkt "stop typing" ook.
         let (_, carry) = parse("Type hello.", &cfg(), Carry::None, None, &mut no);
         let (p, carry) = parse("Stop typing please.", &cfg(), carry, None, &mut no);
@@ -836,7 +1121,7 @@ mod tests {
         // de AI beoordeelt de rest zelf (hier: gewone tekst, dus niets uitgevoerd).
         let mut ai = |_: &str| Some(r#"{"steps":[]}"#.to_string());
         let (p, carry) = parse("Type hello. Command performance was great.", &cfg(), Carry::None, None, &mut ai);
-        assert_eq!(p, vec![t("hello"), Piece::Ignored("performance was great.".into())]);
+        assert_eq!(p, vec![t("hello."), Piece::Ignored("performance was great.".into())]);
         assert_eq!(carry, Carry::None);
     }
 
@@ -994,6 +1279,7 @@ mod tests {
                 Piece::Scroll(_) => "s".into(),
                 Piece::AiClick(..) => "c".into(),
                 Piece::Agent(_) => "a".into(),
+                Piece::Chat(_) => "q".into(),
                 Piece::Command(i) if cfg.commands[*i].phrase == "backspace" => "kbackspace".into(),
                 Piece::Command(_) => "m".into(),
                 Piece::Ignored(_) => "0".into(),

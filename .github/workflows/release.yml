@@ -35,7 +35,8 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           Copy-Item "target/release/speechcontrol.exe" "SpeechControl.exe" -Force
-          $version = (Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $packageVersion = (Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $version = [regex]::Replace($packageVersion, '^(\d+\.\d+).*$', '$1')
           $hash = (Get-FileHash -Algorithm SHA256 "SpeechControl.exe").Hash.ToLowerInvariant()
           $metadata = [ordered]@{
             version = $version
@@ -54,7 +55,8 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $tag = "latest"
-          $notes = "Automated build from commit ${{ github.sha }}.`n`nThe repository README and this executable come from the same commit. The app verifies the SHA-256 in latest.json before installing. The latest tag is a download channel; latest.json identifies the exact build."
+          $version = (Get-Content "latest.json" -Raw | ConvertFrom-Json).version
+          $notes = "Automated build of SpeechControl $version from commit ${{ github.sha }}.`n`nThe repository README and this executable come from the same commit. The app verifies the SHA-256 in latest.json before installing. The latest tag is a download channel; latest.json identifies the exact build."
           $releaseExists = $true
           try {
             $null = gh release view $tag 2>$null
@@ -65,8 +67,8 @@ jobs:
           if ($releaseExists) {
             gh release upload $tag "SpeechControl.exe" "latest.json" --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit $tag --notes $notes --target "${{ github.sha }}"
+            gh release edit $tag --title "Latest SpeechControl $version" --notes $notes --target "${{ github.sha }}"
           } else {
-            gh release create $tag "SpeechControl.exe" "latest.json" --title "Latest SpeechControl" --notes $notes --target "${{ github.sha }}"
+            gh release create $tag "SpeechControl.exe" "latest.json" --title "Latest SpeechControl $version" --notes $notes --target "${{ github.sha }}"
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

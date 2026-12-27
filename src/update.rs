@@ -18,7 +18,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = env!("SPEECHCONTROL_BUILD_VERSION");
 pub const BUILD_COMMIT: &str = env!("SPEECHCONTROL_BUILD_COMMIT");
 pub const RELEASE_PAGE: &str = "https://github.com/Vharixce/SpeechControl/releases/tag/latest";
 
@@ -587,7 +587,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn embedded_version_matches_the_package_version() {
+        let mut parts = env!("CARGO_PKG_VERSION").split('.');
+        let expected = format!("{}.{}", parts.next().unwrap(), parts.next().unwrap());
+        assert_eq!(VERSION, expected);
+    }
+
+    #[test]
     fn versions_and_commits_determine_updates() {
+        assert!(is_newer_build("1.1", "aaaaaaaaaaa", "1.2", "bbbbbbbbbbb"));
+        assert!(is_newer_build("1.9", "aaaaaaaaaaa", "2.0", "bbbbbbbbbbb"));
+        assert!(!is_newer_build("2.0", "aaaaaaaaaaa", "1.9", "bbbbbbbbbbb"));
         assert!(is_newer_build(
             "0.1.0",
             "aaaaaaaaaaa",

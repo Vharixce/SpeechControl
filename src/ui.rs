@@ -6,7 +6,7 @@ use crate::config::{
 };
 use crate::engine::{Cmd, Shared, State};
 use crate::uia::Source;
-use crate::{agent, audio, history, input, overlay, update, vision, win};
+use crate::{agent, audio, chat, history, input, overlay, update, vision, win};
 use crossbeam_channel::Sender;
 use eframe::egui::{self, Color32, RichText, vec2};
 use global_hotkey::hotkey::HotKey;
@@ -20,6 +20,7 @@ use std::time::Instant;
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Dictate,
+    Chat,
     Speak,
     Commands,
     Agent,
@@ -54,6 +55,7 @@ pub struct App {
     textures: HashMap<String, Option<egui::TextureHandle>>,
     on_top_applied: bool,
     agent_task: String,
+    chat_input: String,
     /// Getypt antwoord op een vraag van de AI.
     answer: String,
     ai_click_text: String,
@@ -119,6 +121,7 @@ impl App {
             textures: HashMap::new(),
             on_top_applied: false,
             agent_task: String::new(),
+            chat_input: String::new(),
             answer: String::new(),
             ai_click_text: String::new(),
             hist_selected: None,
@@ -427,9 +430,18 @@ impl App {
     // ------------------------------------------------------------------ top bar
     fn top(&mut self, ui: &mut egui::Ui) {
         let recording = self.shared.recording.load(Ordering::Relaxed);
+        let chat_recording = self.shared.chat_recording.load(Ordering::Relaxed);
+        let agent_recording = self.shared.agent_recording.load(Ordering::Relaxed);
+        let capture_recording = chat_recording || agent_recording;
         ui.add_space(6.0);
         let (label, fill) = if recording {
-            ("⏹  Stop", Color32::from_rgb(190, 45, 45))
+            if chat_recording {
+                ("Chat recording", Color32::from_rgb(190, 45, 45))
+            } else if agent_recording {
+                ("Agent recording", Color32::from_rgb(190, 45, 45))
+            } else {
+                ("⏹  Stop", Color32::from_rgb(190, 45, 45))
+            }
         } else {
             ("🎤  Start dictation", Color32::from_rgb(40, 110, 200))
         };
@@ -437,7 +449,14 @@ impl App {
             ui.image((self.logo.id(), vec2(52.0, 52.0)));
             let w = ui.available_width();
             let btn = egui::Button::new(RichText::new(label).size(22.0).color(Color32::WHITE)).fill(fill).min_size(vec2(w, 52.0));
-            if ui.add(btn).on_hover_text(format!("Hotkey: {}", self.cfg.hotkey_dictate)).clicked() {
+            let hover = if chat_recording {
+                "Use the Chat tab to finish or cancel this recording".to_string()
+            } else if agent_recording {
+                format!("Hotkey: {} (or use Cancel below)", self.cfg.hotkey_agent)
+            } else {
+                format!("Hotkey: {}", self.cfg.hotkey_dictate)
+            };
+            if ui.add_enabled(!capture_recording, btn).on_hover_text(hover).clicked() {
                 let _ = self.tx.send(Cmd::Toggle);
             }
         });
@@ -471,6 +490,7 @@ impl App {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Dictate, "Dictation");
+            ui.selectable_value(&mut self.tab, Tab::Chat, "Chat");
             ui.selectable_value(&mut self.tab, Tab::Speak, "Read aloud");
             ui.selectable_value(&mut self.tab, Tab::Commands, "Commands");
             ui.selectable_value(&mut self.tab, Tab::Agent, "Agent");
@@ -527,7 +547,11 @@ impl App {
             }
             if let Some(a) = answer {
                 self.answer.clear();
-                let _ = self.tx.send(Cmd::Answer(a));
+                if let Some(id) = s.question_id {
+                    let _ = self.tx.send(Cmd::AnswerQuestion(a, id));
+                } else {
+                    let _ = self.tx.send(Cmd::Answer(a));
+                }
             }
         });
     }
@@ -564,10 +588,10 @@ impl App {
         let write = first_alt(&c.write_words);
         let command = first_alt(&c.command_words);
         let stop_typing = first_alt(config::STOP_TYPING);
-        let hint = if c.command_detection == CommandDetection::Commands {
-            format!("Say \"{write} …\" to type text literally; everything else is a command. Typing stays on until you say \"{stop_typing}\".")
-        } else {
-            format!("Say \"{command} …\" for a command, or \"{write} …\" to type text literally.")
+        let hint = match c.command_detection {
+            CommandDetection::Commands => format!("Say \"{write} …\" to type text literally; everything else is a command. Typing stays on until you say \"{stop_typing}\". Built-in alternatives such as \"write\" and \"schrijf\" can also ask the agent to create new content; \"type\" and your configured words stay literal. Informational questions can be answered in Chat."),
+            CommandDetection::Conversation => "Always conversation: speech goes to Chat, nothing is typed and no PC actions run. Stop phrases still work.".to_string(),
+            _ => format!("Say \"{command} …\" for a command, or \"{write} …\" to type text literally."),
         };
         ui.label(RichText::new(hint).weak());
         egui::CollapsingHeader::new("Advanced").default_open(false).show(ui, |ui| {
@@ -623,6 +647,11 @@ impl App {
                     );
                     ui.radio_value(
                         &mut c.command_detection,
+                        CommandDetection::Conversation,
+                        "Always conversation — send speech to Chat; no typing or PC actions (stop phrases still work)",
+                    );
+                    ui.radio_value(
+                        &mut c.command_detection,
                         CommandDetection::Explicit,
                         "Always text (commands only after the command word)",
                     );
@@ -639,6 +668,12 @@ impl App {
                 });
                 ui.end_row();
                 ui.label("");
+                ui.add_enabled(
+                    c.command_detection == CommandDetection::Commands,
+                    egui::Checkbox::new(&mut c.chat_questions, "Informational questions → answer in Chat instead of PC actions"),
+                );
+                ui.end_row();
+                ui.label("");
                 ui.checkbox(&mut c.unknown_command_to_agent, "Unknown command → let the agent do it");
                 ui.end_row();
             });
@@ -648,22 +683,26 @@ impl App {
         });
         egui::CollapsingHeader::new("How dictation works").default_open(false).show(ui, |ui| {
             ui.label(
-                RichText::new(if c.command_detection == CommandDetection::Commands {
-                    format!(
+                RichText::new(match c.command_detection {
+                    CommandDetection::Commands => format!(
                         "To type something, say \"{write}\" first: \"{write} see you soon\" types \"see you soon\" – everything after \
                          \"{write}\" is typed literally, and typing stays on until you say \"{stop_typing}\". Without \"{write}\", what you \
                          say is treated as a command and never typed: just say what you want, like \"press enter\", \"scroll down\", \
                          \"open Discord\" or \"select everything and remove it\". \"{write} see you soon and then press enter\" types the \
                          words and presses Enter. While typing is on, clear commands like \"press enter\" still run; say \"{stop_typing}\" \
-                         first to use AI clicks or agent tasks."
-                    )
-                } else {
-                    format!(
+                         first to use AI clicks or agent tasks. Informational questions can go to Chat; explicit commands and \"hey computer\" \
+                         remain PC actions."
+                    ),
+                    CommandDetection::Conversation => (
+                        "Every dictated message goes to the Chat tab and uses its history, voice and optional web lookup. \
+                         Nothing is typed and no keys, clicks, macros or agent tasks run. Only stop phrases still perform an action. "
+                    ).to_string(),
+                    _ => format!(
                         "Say e.g. \"{command} send\" to run a command, or \"{write} see you tomorrow\" to type the words \
                          literally. The command / write word only counts at the start or after a punctuation mark, so \
                          \"the command line\" stays text. \"Press enter\" as a separate phrase is always the key. Several words: \
                          separate them with commas."
-                    )
+                    ),
                 })
                 .weak(),
             );
@@ -694,6 +733,127 @@ impl App {
                 let _ = self.tx.send(Cmd::Speak(last.clone()));
             }
         });
+    }
+
+    // ------------------------------------------------------------------ chat
+    fn tab_chat(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Chat with the AI");
+        ui.label(
+            "Have a normal conversation, ask for help, look something up, or do a roleplay. \
+             Chat does not click or type on your PC; use the Agent tab for those actions.",
+        );
+        ui.add_space(6.0);
+
+        let entries = self.shared.chat.lock().unwrap().messages().to_vec();
+        egui::ScrollArea::vertical()
+            .id_salt("chat-history")
+            .max_height(330.0)
+            .stick_to_bottom(true)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if entries.is_empty() {
+                    ui.label(RichText::new("No chat messages yet. Type below or use Voice message.").weak());
+                }
+                for entry in &entries {
+                    let role = match entry.message.role {
+                        api::ChatRole::User => "You",
+                        api::ChatRole::Assistant => "AI",
+                        api::ChatRole::System => "System",
+                    };
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(role).strong());
+                        ui.label(&entry.message.content);
+                        if let Some(notice) = &entry.notice {
+                            ui.colored_label(Color32::from_rgb(230, 160, 40), notice);
+                        }
+                        for source in &entry.sources {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(&source.title);
+                                ui.hyperlink_to(&source.url, &source.url);
+                            });
+                            if !source.snippet.is_empty() {
+                                ui.label(RichText::new(&source.snippet).weak().small());
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+
+        ui.add_space(6.0);
+        let mut send = false;
+        ui.horizontal(|ui| {
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut self.chat_input)
+                    .hint_text("Type a message…")
+                    .desired_width(ui.available_width().max(180.0) - 70.0),
+            );
+            send |= field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            send |= ui.button("Send").clicked();
+        });
+        if send && !self.chat_input.trim().is_empty() {
+            let text = std::mem::take(&mut self.chat_input);
+            let continuous = self.cfg.chat_continuous;
+            let _ = self.tx.send(Cmd::RunChat(text.trim().to_string(), continuous));
+        }
+        ui.horizontal_wrapped(|ui| {
+            let voice = if self.shared.chat_recording.load(Ordering::Relaxed) { "Stop voice message" } else { "Voice message" };
+            let question_active = self.shared.question.lock().unwrap().is_some();
+            if ui.add_enabled(!question_active, egui::Button::new(voice)).clicked() {
+                let _ = self.tx.send(Cmd::ChatVoice);
+            }
+            if ui.button("Stop speaking").clicked() {
+                let _ = self.tx.send(Cmd::StopSpeaking);
+            }
+            if ui.button("Stop AI").clicked() {
+                let _ = self.tx.send(Cmd::StopAgent);
+            }
+            let busy = self.shared.chat_busy();
+            if ui.add_enabled(!busy, egui::Button::new("Clear chat")).clicked() {
+                match chat::clear(&self.shared.chat) {
+                    Ok(()) => self.shared.log("Chat history cleared".into()),
+                    Err(e) => self.shared.log(format!("Clearing chat failed: {e}")),
+                }
+            }
+        });
+        ui.label(
+            RichText::new("Voice message records one complete message and then allows up to 6 turns in total, including the first message. Say ‘stop’ or ‘stop task’ to end the conversation.")
+                .weak(),
+        );
+        if self.shared.chat_busy() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(self.shared.chat_status.lock().unwrap().clone());
+            });
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+        let c = &mut self.cfg;
+        ui.heading("Chat settings");
+        egui::Grid::new("chat-settings").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label("Model");
+            ui.text_edit_singleline(&mut c.chat_model);
+            ui.end_row();
+        });
+        ui.checkbox(&mut c.chat_web, "Search DuckDuckGo for every chat message and show sources (the query leaves this PC)");
+        ui.checkbox(&mut c.chat_speak, "Read chat answers aloud");
+        ui.checkbox(&mut c.chat_continuous, "After a chat message, also listen for a spoken follow-up (after any recording ends)");
+        ui.checkbox(&mut c.save_chat_history, "Save chat history locally on this PC");
+        ui.label(
+            RichText::new(format!(
+                "History: {} (maximum 100 messages). Web lookup uses DuckDuckGo; chat answers use your Mistral key.",
+                config::app_dir().join("chat.json").display()
+            ))
+            .weak(),
+        );
+        if !c.save_chat_history {
+            ui.label(
+                RichText::new("New chat content is not written to chat.json or log.txt. An existing chat.json is kept until you click Clear chat.")
+                    .weak(),
+            );
+        }
     }
 
     // ------------------------------------------------------------------ read aloud
@@ -1179,7 +1339,7 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut c.ai_click_words).desired_width(260.0));
                 ui.end_row();
                 ui.label("Max steps per task");
-                ui.add(egui::Slider::new(&mut c.agent_max_steps, 1..=50));
+                ui.add(egui::Slider::new(&mut c.agent_max_steps, 1..=100));
                 ui.end_row();
                 ui.label("Give up if not found within");
                 ui.add(egui::Slider::new(&mut c.find_timeout_s, 3..=60).suffix(" s"));
@@ -1255,6 +1415,10 @@ impl App {
             if ui.button("Clear memory list").clicked() {
                 history::clear_memory();
                 self.hist_textures.clear();
+            }
+            if ui.button("Forget agent tasks").clicked() {
+                agent::clear_task_memory();
+                self.shared.log("Agent task memory cleared".into());
             }
         });
         ui.separator();
@@ -1506,6 +1670,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.tab {
                 Tab::Dictate => self.tab_dictate(ui),
+                Tab::Chat => self.tab_chat(ui),
                 Tab::Speak => self.tab_speak(ui),
                 Tab::Commands => self.tab_commands(ui),
                 Tab::Agent => self.tab_agent(ui),
@@ -1517,7 +1682,10 @@ impl eframe::App for App {
         if self.update_busy.load(Ordering::Relaxed) {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
-        if self.shared.recording.load(Ordering::Relaxed) || self.shared.pending.load(Ordering::Relaxed) > 0 {
+        if self.shared.recording.load(Ordering::Relaxed)
+            || self.shared.pending.load(Ordering::Relaxed) > 0
+            || self.shared.chat_busy()
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         } else if self.shared.status().state != State::Ready || self.shared.speaking() {
             ctx.request_repaint_after(std::time::Duration::from_millis(300));

@@ -6,7 +6,7 @@
 
 use crate::uia::{self, Source, UiElement};
 use crate::{ocr, vision, win};
-use xcap::image::RgbaImage;
+use xcap::image::{RgbaImage, imageops};
 
 type Rect = (i32, i32, i32, i32);
 
@@ -29,7 +29,9 @@ fn overlap(a: Rect, b: Rect) -> i64 {
 fn covered(r: Rect, els: &[UiElement], frac: f32, ratio: i64, only: Option<Source>) -> bool {
     let a = area(r).max(1);
     els.iter().any(|e| {
-        only.is_none_or(|s| e.source == s) && overlap(r, e.rect) as f32 >= frac * a as f32 && area(e.rect) <= a * ratio
+        only.is_none_or(|s| e.source == s)
+            && overlap(r, e.rect) as f32 >= frac * a as f32
+            && area(e.rect) <= a.saturating_mul(ratio)
     })
 }
 
@@ -44,6 +46,54 @@ pub fn screen_elements(img: &RgbaImage, origin: (i32, i32), extra: bool) -> Vec<
         els.truncate(MAX_ELEMENTS);
     }
     els
+}
+
+/// Verdeel één globaal elementbudget eerlijk over de monitoren die iets vonden.
+fn merge_monitor_elements(groups: Vec<Vec<UiElement>>) -> Vec<UiElement> {
+    let groups: Vec<_> = groups.into_iter().filter(|g| !g.is_empty()).collect();
+    if groups.is_empty() {
+        return Vec::new();
+    }
+    let quota = (MAX_ELEMENTS / groups.len()).max(1);
+    groups
+        .into_iter()
+        .flat_map(|els| els.into_iter().take(quota))
+        .take(MAX_ELEMENTS)
+        .collect()
+}
+
+/// Elementen op een composiet van meerdere monitoren. Elke monitor wordt apart
+/// bijgesneden, zodat UIA, OCR en de elementlimieten per scherm geldig blijven.
+/// `monitors` bevat globale schermrechthoeken (x, y, breedte, hoogte).
+pub fn screen_elements_multi(
+    img: &RgbaImage,
+    origin: (i32, i32),
+    extra: bool,
+    monitors: &[(i32, i32, i32, i32)],
+) -> Vec<UiElement> {
+    if monitors.len() <= 1 {
+        return screen_elements(img, origin, extra);
+    }
+    let mut groups = Vec::new();
+    for &(x, y, w, h) in monitors {
+        let (rx, ry) = (x - origin.0, y - origin.1);
+        if rx < 0
+            || ry < 0
+            || w <= 0
+            || h <= 0
+            || rx.saturating_add(w) > img.width() as i32
+            || ry.saturating_add(h) > img.height() as i32
+        {
+            continue;
+        }
+        let crop = imageops::crop_imm(img, rx as u32, ry as u32, w as u32, h as u32).to_image();
+        groups.push(screen_elements(&crop, (x, y), extra));
+    }
+    if groups.iter().all(Vec::is_empty) {
+        screen_elements(img, origin, extra)
+    } else {
+        merge_monitor_elements(groups)
+    }
 }
 
 /// Voeg tekst en iconen toe die nog niet in `els` staan.
@@ -265,6 +315,27 @@ mod tests {
         // Klein stukje binnen een enorm element (document): niet gedekt
         let doc = UiElement { name: String::new(), kind: "document", rect: (0, 0, 1000, 800), source: Source::Windows };
         assert!(!covered((50, 50, 16, 16), &[doc], 0.3, 12, None));
+        // Iconen gebruiken i64::MAX als ratio; dat mag niet overlopen bij overlap.
+        let label = UiElement { name: "label".into(), kind: "text", rect: (100, 100, 40, 16), source: Source::Text };
+        assert!(covered((110, 104, 20, 8), &[label], 0.5, i64::MAX, Some(Source::Text)));
+    }
+
+    #[test]
+    fn merged_element_cap_is_global_and_fair() {
+        let element = |monitor| UiElement {
+            name: format!("element {monitor}"),
+            kind: "button",
+            rect: (monitor, 0, 10, 10),
+            source: Source::Windows,
+        };
+        let groups = (0..3)
+            .map(|monitor| (0..MAX_ELEMENTS).map(|_| element(monitor)).collect::<Vec<_>>())
+            .collect();
+        let merged = merge_monitor_elements(groups);
+        assert_eq!(merged.len(), 519, "three monitors share the global budget");
+        for monitor in 0..3 {
+            assert_eq!(merged.iter().filter(|e| e.rect.0 == monitor).count(), 173);
+        }
     }
 
     /// Detecteert op het echte scherm (klikt niets) en bewaart een plaatje met vakken in $SPRAAK_TEST_DIR.

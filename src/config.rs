@@ -6,6 +6,9 @@ use std::path::PathBuf;
 /// Zo zet je de schrijfmodus uit: die blijft aan staan tot je dit zegt.
 pub const STOP_TYPING: &str = "stop typing, stop met typen";
 
+/// Deze zinnen stoppen de agent meteen, ook tijdens een vraag of een volle wachtrij.
+pub const STOP_AGENT: &str = "stop task, stop the task, stop agent, stop the agent, stop de taak, stop de agent, stop speech control";
+
 /// Hoeveel de AI hardop zegt.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TalkLevel {
@@ -46,6 +49,8 @@ pub enum InsertMethod {
 pub enum CommandDetection {
     /// Alles is een commando, behalve wat na het schrijfwoord komt (zie plan.rs).
     Commands,
+    /// Alles is een gesprek in Chat; alleen stopzinnen voeren nog een actie uit.
+    Conversation,
     /// Alleen na het commandowoord; de rest is altijd tekst.
     Explicit,
     /// Ook herkennen aan de ingestelde zinnen (zoals vroeger).
@@ -239,6 +244,19 @@ pub struct Config {
     /// Laat het statusvenster klein staan ("Ready") als er niets loopt.
     pub status_always: bool,
 
+    // --- Gewoon chatten (geen schermacties) ---
+    pub chat_model: String,
+    /// Zoek eerst informatie op het web en voeg bronnen toe.
+    pub chat_web: bool,
+    /// Lees chatantwoorden hardop voor.
+    pub chat_speak: bool,
+    /// Laat het intentmodel informatieve dicteervragen beantwoorden in Chat in plaats van met pc-acties.
+    pub chat_questions: bool,
+    /// Blijf ook na chatberichten naar een vervolgantwoord luisteren.
+    pub chat_continuous: bool,
+    /// Bewaar de chatgeschiedenis lokaal op deze pc.
+    pub save_chat_history: bool,
+
     // --- Screenshot-geschiedenis ---
     /// Screenshots permanent op schijf bewaren (anders alleen in het geheugen).
     pub save_screenshots: bool,
@@ -339,6 +357,12 @@ impl Default for Config {
             mute_while_talking: true,
             status_panel: true,
             status_always: true,
+            chat_model: "mistral-5-flash".into(),
+            chat_web: false,
+            chat_speak: true,
+            chat_questions: true,
+            chat_continuous: false,
+            save_chat_history: true,
             save_screenshots: true,
             screen_ocr: true,
             live_boxes: false,
@@ -496,6 +520,7 @@ impl Config {
         push(&mut out, &self.command_words);
         push(&mut out, &self.send_word);
         push(&mut out, &self.stop_word);
+        push(&mut out, STOP_AGENT);
         push(&mut out, &self.wake_phrase);
         push(&mut out, &self.agent_words);
         push(&mut out, &self.ai_click_words);
@@ -511,5 +536,26 @@ impl Config {
         }
         out.truncate(60);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_config_defaults_to_contextual_chat_questions() {
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert!(cfg.chat_questions);
+        assert_eq!(cfg.command_detection, CommandDetection::Commands);
+    }
+
+    #[test]
+    fn conversation_mode_survives_config_roundtrip() {
+        let cfg = Config { command_detection: CommandDetection::Conversation, ..Config::default() };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let restored: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.command_detection, CommandDetection::Conversation);
+        assert!(restored.chat_questions);
     }
 }

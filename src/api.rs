@@ -2,6 +2,7 @@
 
 use crate::config::{Config, SttProvider, VisionProvider};
 use base64::Engine as _;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -129,10 +130,22 @@ fn transcribe_once(cfg: &Config, wav: &[u8], with_language: bool) -> Result<Stri
     Ok(v.get("text").and_then(|t| t.as_str()).unwrap_or("").trim().to_string())
 }
 
+/// Eén tekst- of beelddeel van een vision-verzoek. Delen blijven in deze volgorde staan,
+/// zodat een beeld direct een eigen rol-label kan krijgen.
+pub enum VisionPart {
+    Text(String),
+    Image(Vec<u8>),
+}
+
 /// Stel een vraag over één of meer afbeeldingen (JPEG) aan het ingestelde vision-model.
 /// Geeft het tekstantwoord terug.
 pub fn vision(cfg: &Config, prompt: &str, images: &[Vec<u8>]) -> Result<String, String> {
     vision_with(cfg, None, prompt, images)
+}
+
+/// Zoals `vision`, maar met tekst en beelden in een zelf gekozen volgorde.
+pub fn vision_parts(cfg: &Config, parts: &[VisionPart]) -> Result<String, String> {
+    vision_with_parts(cfg, None, parts)
 }
 
 /// Eerste poging mag zo lang duren; daarna één nieuwe poging (Mistral laat drukke verzoeken soms
@@ -186,7 +199,27 @@ fn is_reasoning_model(model: &str) -> bool {
 
 /// Zoals `vision`, maar met een ander Mistral-model (bijv. het snelle model voor controles).
 pub fn vision_with(cfg: &Config, mistral_model: Option<&str>, prompt: &str, images: &[Vec<u8>]) -> Result<String, String> {
+    let mut parts = Vec::with_capacity(images.len() + 1);
+    parts.push(VisionPart::Text(prompt.to_string()));
+    parts.extend(images.iter().cloned().map(VisionPart::Image));
+    vision_with_parts(cfg, mistral_model, &parts)
+}
+
+fn content_from_parts(parts: &[VisionPart]) -> Vec<Value> {
     let b64 = base64::engine::general_purpose::STANDARD;
+    parts
+        .iter()
+        .map(|part| match part {
+            VisionPart::Text(text) => json!({ "type": "text", "text": text }),
+            VisionPart::Image(img) => {
+                let data = format!("data:image/jpeg;base64,{}", b64.encode(img));
+                json!({ "type": "image_url", "image_url": data })
+            }
+        })
+        .collect()
+}
+
+fn vision_with_parts(cfg: &Config, mistral_model: Option<&str>, parts: &[VisionPart]) -> Result<String, String> {
     let text_of = |v: &Value| -> String {
         match v {
             Value::String(s) => s.clone(),
@@ -202,11 +235,7 @@ pub fn vision_with(cfg: &Config, mistral_model: Option<&str>, prompt: &str, imag
             if key.is_empty() {
                 return Err("No Mistral API key entered".into());
             }
-            let mut content = vec![json!({ "type": "text", "text": prompt })];
-            for img in images {
-                let data = format!("data:image/jpeg;base64,{}", b64.encode(img));
-                content.push(json!({ "type": "image_url", "image_url": data }));
-            }
+            let content = content_from_parts(parts);
             let mut body = json!({
                 "model": model,
                 "messages": [{ "role": "user", "content": content }],
@@ -234,6 +263,88 @@ pub fn vision_with(cfg: &Config, mistral_model: Option<&str>, prompt: &str, imag
             let v = r?;
             Ok(text_of(v.pointer("/choices/0/message/content").unwrap_or(&Value::Null)))
         }
+    }
+}
+
+/// Rol in een gewoon gesprek (zonder screenshots of JSON-uitvoer).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatRole {
+    System,
+    User,
+    Assistant,
+}
+
+impl ChatRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub content: String,
+}
+
+impl ChatMessage {
+    pub fn new(role: ChatRole, content: impl Into<String>) -> Self {
+        Self { role, content: content.into() }
+    }
+}
+
+fn chat_body(model: &str, messages: &[ChatMessage], temperature: f32) -> (Value, bool) {
+    let messages: Vec<Value> = messages
+        .iter()
+        .map(|m| json!({ "role": m.role.as_str(), "content": m.content }))
+        .collect();
+    let mut body = json!({ "model": model, "messages": messages });
+    let reasoning = is_reasoning_model(model);
+    if reasoning {
+        body["reasoning_effort"] = json!("low");
+    } else {
+        body["temperature"] = json!(temperature.clamp(0.0, 1.0));
+    }
+    (body, reasoning)
+}
+
+/// Gewoon conversationeel antwoord met de volledige rolgeschiedenis, zonder vision of JSON-format.
+pub fn chat_completion(cfg: &Config, messages: &[ChatMessage], temperature: f32) -> Result<String, String> {
+    let url = "https://api.mistral.ai/v1/chat/completions";
+    let key = cfg.mistral_key.trim();
+    let model = cfg.chat_model.trim();
+    if key.is_empty() {
+        return Err("No Mistral API key entered".into());
+    }
+    if model.is_empty() {
+        return Err("No chat model configured".into());
+    }
+    let (mut body, reasoning) = chat_body(model, messages, temperature);
+    let auth = format!("Bearer {key}");
+    let mut r = post_retry(&|| agent().post(url).header("Authorization", &auth), &body);
+    if !reasoning && r.as_ref().is_err_and(|e| e.contains("reasoning_effort")) {
+        REASONING.lock().unwrap().push(model.to_string());
+        if let Some(o) = body.as_object_mut() {
+            o.remove("temperature");
+            o.insert("reasoning_effort".into(), json!("low"));
+        }
+        r = post_retry(&|| agent().post(url).header("Authorization", &auth), &body);
+    }
+    let v = r?;
+    let content = v.pointer("/choices/0/message/content").unwrap_or(&Value::Null);
+    let text = match content {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().filter_map(|c| c.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join(""),
+        _ => String::new(),
+    };
+    if text.trim().is_empty() {
+        Err("The AI gave an empty chat answer".into())
+    } else {
+        Ok(text.trim().to_string())
     }
 }
 
@@ -331,6 +442,42 @@ pub fn mistral_speech(cfg: &Config, text: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vision_parts_keep_text_labels_adjacent_to_images() {
+        let parts = [
+            super::VisionPart::Text("before".into()),
+            super::VisionPart::Image(vec![1, 2]),
+            super::VisionPart::Text("current".into()),
+            super::VisionPart::Image(vec![3]),
+        ];
+        let content = super::content_from_parts(&parts);
+        assert_eq!(content.len(), 4);
+        assert_eq!(content[0]["type"].as_str(), Some("text"));
+        assert_eq!(content[0]["text"].as_str(), Some("before"));
+        assert_eq!(content[1]["type"].as_str(), Some("image_url"));
+        assert_eq!(content[2]["text"].as_str(), Some("current"));
+        assert_eq!(content[3]["type"].as_str(), Some("image_url"));
+    }
+
+    #[test]
+    fn chat_body_preserves_roles_and_model_parameters() {
+        let messages = vec![
+            super::ChatMessage::new(super::ChatRole::System, "system"),
+            super::ChatMessage::new(super::ChatRole::User, "user"),
+            super::ChatMessage::new(super::ChatRole::Assistant, "assistant"),
+        ];
+        let (body, reasoning) = super::chat_body("mistral-small-latest", &messages, 0.7);
+        assert!(!reasoning);
+        assert!((body["temperature"].as_f64().unwrap() - 0.7).abs() < 0.000001);
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][1]["content"], "user");
+        assert_eq!(body["messages"][2]["role"], "assistant");
+        let (body, reasoning) = super::chat_body("mistral-5-flash", &messages, 0.7);
+        assert!(reasoning);
+        assert!(body.get("temperature").is_none());
+        assert_eq!(body["reasoning_effort"], "low");
+    }
+
     /// Vereist een lokale testserver op poort 8765 (zie ontwikkelnotities).
     #[test]
     #[ignore]

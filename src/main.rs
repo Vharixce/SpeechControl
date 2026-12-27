@@ -3,6 +3,7 @@
 
 mod agent;
 mod api;
+mod chat;
 mod audio;
 mod commands;
 mod config;
@@ -38,10 +39,16 @@ fn main() -> eframe::Result {
     history::load_saved();
 
     let shared = Arc::new(engine::Shared::default());
-    *shared.cfg.write().unwrap() = config::Config::load();
+    let cfg = config::Config::load();
+    let (history, warning) = chat::History::load();
+    *shared.chat.lock().unwrap() = history;
+    if let Some(warning) = warning {
+        shared.log(warning);
+    }
+    *shared.cfg.write().unwrap() = cfg;
     let tx = engine::start(shared.clone());
     wake::start(shared.clone(), tx.clone());
-    panel::start(shared.clone());
+    panel::start(shared.clone(), tx.clone());
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()

@@ -35,6 +35,11 @@ const POLITE_MAX: Duration = Duration::from_secs(10);
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// Verandert wanneer de gebruiker spraak stopt of een nieuwe voorleesactie die onderbreekt.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::SeqCst)
+}
+
 struct Item {
     text: String,
     kind: Kind,

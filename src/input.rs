@@ -5,6 +5,9 @@ use crate::{agent, history, vision, win};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, VK_RETURN, VK_TAB,
+};
 
 fn enigo() -> Result<Enigo, String> {
     Enigo::new(&Settings::default()).map_err(|e| format!("Input simulation not available: {e}"))
@@ -19,6 +22,11 @@ static PLACED: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 /// focus heeft, zonder nog eens op dezelfde plek te klikken (dat zou bijv. een tweede tabblad openen).
 pub fn mark_placed() {
     *PLACED.lock().unwrap() = Some(win::cursor_pos());
+}
+
+/// Vergeet een oude klikpositie na een muisactie die geen focus geeft.
+pub fn clear_placed() {
+    *PLACED.lock().unwrap() = None;
 }
 
 /// Zorg dat het juiste tekstveld de focus heeft.
@@ -46,6 +54,64 @@ pub fn focus_target(target: InsertTarget) -> Result<(), String> {
     Ok(())
 }
 
+fn key_event(vk: u16, scan: u16, flags: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: enigo::EVENT_MARKER as usize },
+        },
+    }
+}
+
+fn push_key(events: &mut Vec<INPUT>, vk: u16) {
+    events.push(key_event(vk, 0, 0));
+    events.push(key_event(vk, 0, KEYEVENTF_KEYUP));
+}
+
+/// Bouw precies één eventpaar per UTF-16-code-eenheid. Enigo 0.6 stuurt bij \n en \t ook
+/// nog een Unicode-teken mee (daardoor dubbel) en gebruikt bij een surrogaatpaar voor de
+/// tweede key-up de verkeerde code-eenheid.
+fn text_events(text: &str) -> Result<Vec<INPUT>, String> {
+    let mut events = Vec::with_capacity(text.len() * 2);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\0' => return Err("The text contained a null byte".into()),
+            '\n' | '\r' => {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                push_key(&mut events, VK_RETURN);
+            }
+            '\t' => push_key(&mut events, VK_TAB),
+            _ => {
+                let mut buffer = [0u16; 2];
+                for &unit in c.encode_utf16(&mut buffer).iter() {
+                    events.push(key_event(0, unit, KEYEVENTF_UNICODE));
+                    events.push(key_event(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+                }
+            }
+        }
+    }
+    Ok(events)
+}
+
+fn type_text(text: &str) -> Result<(), String> {
+    let events = text_events(text)?;
+    if events.is_empty() {
+        return Ok(());
+    }
+    let sent = unsafe { SendInput(events.len() as u32, events.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+    if sent != events.len() as u32 {
+        return Err(format!(
+            "Could not type all text ({sent} of {} events): {}",
+            events.len(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
 pub fn insert_text(text: &str, method: InsertMethod, target: InsertTarget) -> Result<(), String> {
     if text.is_empty() {
         return Ok(());
@@ -53,7 +119,7 @@ pub fn insert_text(text: &str, method: InsertMethod, target: InsertTarget) -> Re
     focus_target(target)?;
     agent::test_guard(win::foreground_window())?;
     match method {
-        InsertMethod::Type => enigo()?.text(text).map_err(|e| e.to_string()),
+        InsertMethod::Type => type_text(text),
         InsertMethod::Paste => {
             let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
             let old = cb.get_text().ok();
@@ -215,6 +281,19 @@ pub fn scroll_at(x: i32, y: i32, amount: i32) -> Result<(), String> {
     e.scroll(amount, Axis::Vertical).map_err(|x| x.to_string())
 }
 
+/// Verplaats alleen de muis (hover), zonder knop in te drukken. Dit markeert de positie
+/// bewust niet als geklikt: een hover geeft een tekstveld immers geen focus.
+pub fn move_at(x: i32, y: i32) -> Result<(), String> {
+    agent::test_guard(win::root_at(x, y))?;
+    let mut e = enigo()?;
+    win::set_cursor_pos(x, y);
+    // Dezelfde echte muisbeweging als bij een klik, zodat apps en tooltip-timers hem zien.
+    e.move_mouse(0, 0, Coordinate::Rel).map_err(|x| x.to_string())?;
+    std::thread::sleep(Duration::from_millis(40));
+    clear_placed();
+    Ok(())
+}
+
 pub fn click_at(x: i32, y: i32, button: MouseButton, double: bool) -> Result<(), String> {
     agent::test_guard(win::root_at(x, y))?;
     let mut e = enigo()?;
@@ -242,18 +321,27 @@ pub fn run_steps(steps: &[Step], cfg: &Config, host: &dyn agent::Host) -> Result
     win::wait_modifiers_released();
     win::ensure_target_focus();
     for step in steps {
+        if agent::stopped() {
+            return Err(agent::STOPPED.into());
+        }
         match step {
             Step::Keys { keys } => press_combo(keys)?,
             Step::Type { text } => insert_text(text, method, InsertTarget::LastWindow)?,
             Step::Click { x, y, button, double } => click_at(*x, *y, *button, *double)?,
-            Step::Wait { ms } => std::thread::sleep(Duration::from_millis(*ms as u64)),
+            Step::Wait { ms } => agent::wait_while_running(*ms as u64)?,
             Step::AiClick { instruction, button, double } => agent::ai_click(cfg, instruction, *button, *double, host)?,
             Step::ClickImage { path, threshold, button, double, timeout_ms } => {
                 let template = vision::load_template(path)?;
                 let start = Instant::now();
                 loop {
+                    if agent::stopped() {
+                        return Err(agent::STOPPED.into());
+                    }
                     let hit = vision::find_on_screen(&template)?;
                     let found = hit.as_ref().is_some_and(|h| h.score >= *threshold);
+                    if agent::stopped() {
+                        return Err(agent::STOPPED.into());
+                    }
                     let give_up = !found && start.elapsed().as_millis() >= *timeout_ms as u128;
                     if found || give_up {
                         // Bewaar de screenshot in de geschiedenis
@@ -276,11 +364,11 @@ pub fn run_steps(steps: &[Step], cfg: &Config, host: &dyn agent::Host) -> Result
                         history::finish(hid, &format!("✗ Not found (best match {score:.0}%)"));
                         return Err(format!("Image not found on screen (best match {score:.0}%): {path}"));
                     }
-                    std::thread::sleep(Duration::from_millis(300));
+                    agent::wait_while_running(300)?;
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(40));
+        agent::wait_while_running(40)?;
     }
     Ok(())
 }
@@ -309,5 +397,74 @@ mod tests {
         insert_text(" and more.", InsertMethod::Type, InsertTarget::UnderMouse).unwrap();
         press_combo("enter").unwrap();
         insert_text("Pasted line", InsertMethod::Paste, InsertTarget::UnderMouse).unwrap();
+    }
+
+    fn key_data(event: &INPUT) -> KEYBDINPUT {
+        unsafe { event.Anonymous.ki }
+    }
+
+    #[test]
+    fn builds_exact_key_events() {
+        let events = text_events("a\n\r\n\tb😀").unwrap();
+        let keys: Vec<_> = events.iter().map(key_data).collect();
+        assert_eq!(keys.len(), 14, "a, Return, one Return for CRLF, Tab, b, and two UTF-16 surrogates");
+        assert!(keys.iter().all(|k| k.dwExtraInfo == enigo::EVENT_MARKER as usize));
+        for pair in keys.chunks(2) {
+            assert_eq!(pair[0].wVk, pair[1].wVk);
+            assert_eq!(pair[0].wScan, pair[1].wScan, "key-down and key-up must use the same code unit");
+            assert_eq!(pair[1].dwFlags & KEYEVENTF_KEYUP, KEYEVENTF_KEYUP);
+        }
+        assert_eq!(keys[2].wVk, VK_RETURN);
+        assert_eq!(keys[4].wVk, VK_RETURN, "CRLF must produce only one Return");
+        assert_eq!(keys[6].wVk, VK_TAB);
+        assert_eq!(keys[2].dwFlags & KEYEVENTF_UNICODE, 0, "Return must not also be sent as a Unicode character");
+        assert_eq!(keys[6].dwFlags & KEYEVENTF_UNICODE, 0, "Tab must not also be sent as a Unicode character");
+        assert_eq!([keys[10].wScan, keys[11].wScan, keys[12].wScan, keys[13].wScan], [0xD83D, 0xD83D, 0xDE00, 0xDE00]);
+    }
+
+    #[test]
+    fn rejects_null_in_typed_text() {
+        assert!(text_events("a\0b").is_err());
+    }
+
+    fn form_text() -> Option<String> {
+        let state = std::fs::read_to_string(std::env::var("SPRAAK_FORM").ok()?).ok()?;
+        Some(state.split_once('|')?.1.replace("\r\n", "\n"))
+    }
+
+    fn settled_form_text() -> String {
+        let mut previous = None;
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(100));
+            if let Some(current) = form_text() {
+                if previous.as_deref() == Some(current.as_str()) {
+                    return current;
+                }
+                previous = Some(current);
+            }
+        }
+        previous.unwrap_or_else(|| panic!("Could not read the SPRAAK_FORM state file"))
+    }
+
+    /// Needs an empty TargetTest window and the SPRAAK_FORM state file from engine::tests::steps_in_test_window.
+    #[test]
+    #[ignore]
+    fn types_exact_text_under_mouse() {
+        win::set_dpi_aware();
+        win::set_cursor_pos(350, 250);
+        std::thread::sleep(Duration::from_millis(200));
+        agent::test_guard(win::root_under_cursor()).unwrap();
+        focus_target(InsertTarget::UnderMouse).unwrap();
+        let initial = settled_form_text();
+        assert!(initial.is_empty(), "Start this test with an empty TargetTest text box, not {initial:?}");
+
+        let mut text = "Exact punctuation: commas, periods; colons: dashes - and quotes \"'.
+Second line\twith a tab and Unicode: café, naïve, €, 😀.
+".to_string();
+        text.push_str(&"Long text with spaces, commas, and periods. ".repeat(8));
+        text.push_str("\nLast line: exact.");
+        insert_text(&text, InsertMethod::Type, InsertTarget::UnderMouse).unwrap();
+
+        assert_eq!(settled_form_text(), text);
     }
 }

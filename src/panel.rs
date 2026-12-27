@@ -2,8 +2,9 @@
 //! wacht of klaar is voor de volgende taak. Je klikt er doorheen (behalve bij een vraag, dan staan er
 //! knoppen in), het pakt nooit de focus en het staat niet op screenshots, dus de AI ziet het niet.
 
-use crate::engine::{Shared, State, Status};
-use crate::{talk, win};
+use crate::engine::{Cmd, Shared, State, Status};
+use crate::win;
+use crossbeam_channel::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -35,7 +36,7 @@ struct Look {
 }
 
 static LOOK: Mutex<Option<Look>> = Mutex::new(None);
-static CLICKED: Mutex<Option<Btn>> = Mutex::new(None);
+static CLICKED: Mutex<Option<(Btn, u64)>> = Mutex::new(None);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -55,8 +56,8 @@ fn accent(s: State) -> COLORREF {
     }
 }
 
-pub fn start(shared: Arc<Shared>) {
-    std::thread::spawn(move || unsafe { run(shared) });
+pub fn start(shared: Arc<Shared>, tx: Sender<Cmd>) {
+    std::thread::spawn(move || unsafe { run(shared, tx) });
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -83,7 +84,7 @@ fn wanted(shared: &Shared, s: &Status) -> Size {
     }
 }
 
-unsafe fn run(shared: Arc<Shared>) {
+unsafe fn run(shared: Arc<Shared>, tx: Sender<Cmd>) {
     unsafe {
         let class = wide("SpeechControlPanel");
         let hinst = GetModuleHandleW(std::ptr::null());
@@ -127,13 +128,17 @@ unsafe fn run(shared: Arc<Shared>) {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            if let Some(b) = CLICKED.lock().unwrap().take() {
-                let answer = |a: &str| *shared.answer.lock().unwrap() = Some(a.into());
+            if let Some((b, id)) = CLICKED.lock().unwrap().take() {
+                let answer = |a: &str| {
+                    shared.answer_question_id(id, a.into());
+                };
                 match b {
                     Btn::Yes => answer("yes"),
                     Btn::No => answer("no"),
                     Btn::Skip => answer(""),
-                    Btn::Stop => talk::stop_all(&shared),
+                    Btn::Stop => {
+                        let _ = tx.send(Cmd::StopAgent);
+                    }
                 }
             }
             let mut status = shared.status();
@@ -330,7 +335,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_LBUTTONUP => {
                 let (x, y) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
                 let hit = LOOK.lock().unwrap().as_ref().and_then(|l| {
-                    l.buttons.iter().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|b| b.1)
+                    let id = l.status.question_id?;
+                    l.buttons
+                        .iter()
+                        .find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+                        .map(|b| (b.1, id))
                 });
                 if hit.is_some() {
                     *CLICKED.lock().unwrap() = hit;
@@ -362,7 +371,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::Question;
+    use crate::engine::{Question, QuestionOwner};
 
     /// Zet de muis (zonder te klikken) op elk scherm en kijkt of het statusvenster meekomt, in elke stand.
     #[test]
@@ -370,7 +379,8 @@ mod tests {
     fn follows_the_mouse() {
         win::set_dpi_aware();
         let sh = Arc::new(Shared::default());
-        start(sh.clone());
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        start(sh.clone(), tx);
         let title = wide("SpeechControl status");
         let class = wide("SpeechControlPanel");
         let find = || unsafe { FindWindowW(class.as_ptr(), title.as_ptr()) };
@@ -387,7 +397,9 @@ mod tests {
         for name in ["ready", "busy", "question"] {
             match name {
                 "busy" => sh.set_job(Some("Open Discord")),
-                "question" => *sh.question.lock().unwrap() = Some(Question { text: "Do you mean Play?".into(), yes_no: true }),
+                "question" => {
+                    sh.set_question(Question { id: 0, text: "Do you mean Play?".into(), yes_no: true, owner: QuestionOwner::Agent });
+                }
                 _ => {}
             }
             std::thread::sleep(Duration::from_millis(150));

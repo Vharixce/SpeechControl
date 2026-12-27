@@ -27,6 +27,8 @@ pub enum Piece {
     Scroll(i32),
     /// "hey computer, <taak>": de agent voert een taak in meerdere stappen uit.
     Agent(String),
+    /// Een informatieve vraag of gespreksturn; nooit een actie op de pc.
+    Chat(String),
     /// Na het commandowoord, maar niet herkend (en niet naar de agent gestuurd).
     Unknown(String),
     /// Geen opdracht en geen tekst om te typen ("oh my god").
@@ -246,6 +248,7 @@ fn parse_free(text: &str, cfg: &Config, trig: &[Trigger], judge: &mut Judge) -> 
     let (text, keys) = plan::split_keys(text, cfg);
     let mut out = match cfg.command_detection {
         CommandDetection::Explicit | CommandDetection::Commands | CommandDetection::Phrases => parse_phrases(text, cfg, trig, None).0,
+        CommandDetection::Conversation => plan::conversation(text, cfg),
         CommandDetection::Ai => {
             let (pieces, occ) = parse_phrases(text, cfg, trig, None);
             match if occ.is_empty() { None } else { judge(text, &occ) } {
@@ -309,6 +312,9 @@ pub fn parse(text: &str, cfg: &Config) -> Vec<Piece> {
 
 /// Ontleed een stuk herkende tekst. `carry` komt van het vorige stuk (zelfde opname).
 pub fn parse_from(text: &str, cfg: &Config, carry: Carry, judge: &mut Judge) -> (Vec<Piece>, Carry) {
+    if cfg.command_detection == CommandDetection::Conversation {
+        return (plan::conversation(text, cfg), Carry::None);
+    }
     let trig = triggers(cfg);
     let cmd_words = alternatives(&cfg.command_words);
     let write_words = alternatives(&cfg.write_words);
@@ -463,6 +469,14 @@ mod tests {
         let cfg = cfg();
         assert_eq!(parse("Just text.", &cfg), vec![Piece::Text("Just text.".into())]);
         assert_eq!(parse("Stop dictation", &cfg), vec![Piece::Stop]);
+    }
+
+    #[test]
+    fn conversation_mode_bypasses_command_parsing() {
+        let mut cfg = cfg();
+        cfg.command_detection = CommandDetection::Conversation;
+        assert_eq!(parse("Type hello", &cfg), vec![Piece::Chat("Type hello".into())]);
+        assert_eq!(parse("Press enter", &cfg), vec![Piece::Chat("Press enter".into())]);
     }
 
     #[test]

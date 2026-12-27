@@ -5,7 +5,8 @@ use crate::talk::{Lang, short};
 use crate::uia::{Source, UiElement};
 use crate::{api, detect, history, input, vision, win};
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use xcap::image::{RgbaImage, imageops};
@@ -14,15 +15,49 @@ use xcap::image::{RgbaImage, imageops};
 const SEND_W: u32 = 1280;
 
 pub static RUNNING: AtomicBool = AtomicBool::new(false);
-static STOP: AtomicBool = AtomicBool::new(false);
+static STOP_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// Er is maar één muis: AI-klikken en agent-taken wachten op elkaar.
 static MOUSE: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// Een queued job en al zijn geneste stappen delen dezelfde stop-toestand.
+    static QUEUED_TASK: Cell<bool> = const { Cell::new(false) };
+    /// De epoch waarmee deze thread zijn actie heeft geaccepteerd.
+    static TASK_EPOCH: Cell<Option<u64>> = const { Cell::new(None) };
+    /// De laatste muisactie op deze job-thread gaf geen focus (hover of scroll).
+    static LAST_NO_FOCUS: Cell<bool> = const { Cell::new(false) };
+}
 
 /// Foutmelding als de gebruiker zelf gestopt is (geen echte fout).
 pub const STOPPED: &str = "Stopped by you";
 /// Hoe vaak de AI hooguit iets mag vragen.
 const MAX_ASKS_CLICK: u32 = 2;
 const MAX_ASKS_TASK: u32 = 4;
+
+/// Begrensd geheugen voor eerdere taken binnen dezelfde programmasessie.
+const MAX_TASK_MEMORIES: usize = 3;
+const MAX_MEMORY_CHARS: usize = 7000;
+const MAX_ANSWER_CHARS: usize = 2000;
+const MAX_ANSWERS_CHARS: usize = 24000;
+
+/// Eerdere taken zijn context, geen bewezen feiten of nieuwe opdrachten.
+#[derive(Clone, Debug)]
+struct TaskMemory {
+    task: String,
+    outcome: String,
+    past: Vec<String>,
+    /// Eerdere modelantwoorden zonder getypte inhoud of antwoorden van de gebruiker.
+    answers: Vec<String>,
+}
+
+/// Alles wat de agent in de huidige taak heeft besloten en gedaan.
+#[derive(Default)]
+struct RunLog {
+    past: Vec<String>,
+    answers: Vec<String>,
+}
+
+static TASK_MEMORY: Mutex<Vec<TaskMemory>> = Mutex::new(Vec::new());
 
 /// Antwoord op een vraag van de AI.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,12 +89,32 @@ pub trait Host {
 struct Busy(#[allow(dead_code)] MutexGuard<'static, ()>);
 
 impl Busy {
-    fn new() -> Self {
+    fn new() -> Result<Self, String> {
+        // Leg het acceptatiemoment vast vóór het wachten op de muis. Een stop die tijdens
+        // dat wachten komt, blijft daardoor geldig voor deze actie.
+        let epoch = current_epoch();
         let g = MOUSE.lock().unwrap_or_else(|e| e.into_inner());
-        STOP.store(false, Ordering::SeqCst);
+        if epoch_is_stopped(epoch) {
+            return Err(STOPPED.into());
+        }
         RUNNING.store(true, Ordering::SeqCst);
-        Busy(g)
+        Ok(Busy(g))
     }
+}
+
+struct QueuedTaskGuard(bool);
+
+impl Drop for QueuedTaskGuard {
+    fn drop(&mut self) {
+        QUEUED_TASK.with(|q| q.set(self.0));
+    }
+}
+
+/// Markeer een job die al uit de wachtrij is gehaald; geneste stappen behouden zijn epoch.
+pub fn run_queued<T>(f: impl FnOnce() -> T) -> T {
+    let previous = QUEUED_TASK.with(|q| q.replace(true));
+    let _guard = QueuedTaskGuard(previous);
+    f()
 }
 
 impl Drop for Busy {
@@ -68,8 +123,50 @@ impl Drop for Busy {
     }
 }
 
+/// De epoch van de actie die deze thread uitvoert. Een nieuwe thread neemt bij zijn
+/// eerste actie de huidige epoch over; een bestaande thread behoudt zijn acceptatiemoment.
+pub fn current_epoch() -> u64 {
+    TASK_EPOCH.with(|e| {
+        if let Some(epoch) = e.get() {
+            epoch
+        } else {
+            let epoch = STOP_EPOCH.load(Ordering::SeqCst);
+            e.set(Some(epoch));
+            epoch
+        }
+    })
+}
+
+/// Geef een thread de epoch van het werk dat hij nu gaat doen.
+pub fn set_current_epoch(epoch: u64) {
+    TASK_EPOCH.with(|e| e.set(Some(epoch)));
+}
+
+pub fn epoch_is_stopped(epoch: u64) -> bool {
+    epoch != STOP_EPOCH.load(Ordering::SeqCst)
+}
+
 pub fn stopped() -> bool {
-    STOP.load(Ordering::SeqCst)
+    epoch_is_stopped(current_epoch())
+}
+
+pub fn in_queued_task() -> bool {
+    QUEUED_TASK.with(|q| q.get())
+}
+
+struct EpochGuard(Option<u64>);
+
+impl Drop for EpochGuard {
+    fn drop(&mut self) {
+        TASK_EPOCH.with(|e| e.set(self.0));
+    }
+}
+
+/// Voer uitgestelde of overgedragen werk uit met de epoch van het acceptatiemoment.
+pub fn run_with_epoch<T>(epoch: u64, f: impl FnOnce() -> T) -> T {
+    let previous = TASK_EPOCH.with(|e| e.replace(Some(epoch)));
+    let _guard = EpochGuard(previous);
+    f()
 }
 
 /// Een gevonden element.
@@ -91,21 +188,128 @@ fn spoken(desc: &str) -> String {
     short(inner, 60)
 }
 
+/// Verhoog alleen de globale epoch; nooit resetten, anders zou een nieuwe actie een
+/// stop voor een oudere actie kunnen wissen.
 pub fn request_stop() {
-    STOP.store(true, Ordering::SeqCst);
+    STOP_EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Accepteer een nieuwe directe actie op deze thread en geef zijn epoch terug.
+/// Geneste queued stappen behouden de epoch van de job waartoe ze behoren.
+pub fn accept_direct_action() -> u64 {
+    if in_queued_task() {
+        return current_epoch();
+    }
+    let epoch = STOP_EPOCH.load(Ordering::SeqCst);
+    set_current_epoch(epoch);
+    epoch
+}
+
+pub fn wait_while_running(ms: u64) -> Result<(), String> {
+    let end = Instant::now() + Duration::from_millis(ms);
+    loop {
+        if stopped() {
+            return Err(STOPPED.into());
+        }
+        let now = Instant::now();
+        if now >= end {
+            return Ok(());
+        }
+        std::thread::sleep((end - now).min(Duration::from_millis(50)));
+    }
 }
 
 pub fn is_running() -> bool {
     RUNNING.load(Ordering::SeqCst)
 }
 
-struct Shot {
-    img: RgbaImage,
-    /// Linkerbovenhoek van het scherm in schermcoördinaten.
-    origin: (i32, i32),
+pub fn last_action_without_focus() -> bool {
+    LAST_NO_FOCUS.with(|last| last.get())
 }
 
-/// Screenshot van het scherm waar het punt (x, y) op ligt.
+fn set_last_no_focus(value: bool) {
+    LAST_NO_FOCUS.with(|last| last.set(value));
+}
+
+struct Shot {
+    img: RgbaImage,
+    /// Linkerbovenhoek van het virtuele bureaublad in schermcoördinaten.
+    origin: (i32, i32),
+    /// Globale rechthoek van elke succesvol vastgelegde monitor (x, y, breedte, hoogte).
+    monitors: Vec<(i32, i32, i32, i32)>,
+    /// Monitoren die overgeslagen zijn; de andere monitoren blijven bruikbaar.
+    warnings: Vec<String>,
+}
+
+/// Zet alle monitoren op hun echte relatieve positie in één beeld voor het model.
+fn compose_screens(frames: Vec<(i32, i32, RgbaImage)>) -> Result<Shot, String> {
+    if frames.is_empty() {
+        return Err("No screen found".into());
+    }
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    let mut monitors = Vec::with_capacity(frames.len());
+    for (x, y, img) in &frames {
+        let (w, h) = (img.width() as i32, img.height() as i32);
+        min_x = min_x.min(*x);
+        min_y = min_y.min(*y);
+        max_x = max_x.max((*x).saturating_add(w));
+        max_y = max_y.max((*y).saturating_add(h));
+        monitors.push((*x, *y, w, h));
+    }
+    let width = max_x.checked_sub(min_x).and_then(|v| u32::try_from(v).ok()).ok_or("Invalid monitor layout")?;
+    let height = max_y.checked_sub(min_y).and_then(|v| u32::try_from(v).ok()).ok_or("Invalid monitor layout")?;
+    let mut img = RgbaImage::from_pixel(width, height, xcap::image::Rgba([0, 0, 0, 255]));
+    for (x, y, frame) in &frames {
+        imageops::overlay(&mut img, frame, i64::from(*x - min_x), i64::from(*y - min_y));
+    }
+    Ok(Shot { img, origin: (min_x, min_y), monitors, warnings: Vec::new() })
+}
+
+/// Screenshot van elke monitor, zodat de agent niet alleen het muisscherm ziet.
+/// Een defecte monitor wordt overgeslagen; alleen als alle monitoren mislukken is dit een fout.
+fn capture_all() -> Result<Shot, String> {
+    let monitors = xcap::Monitor::all().map_err(|e| format!("Screenshot failed: {e}"))?;
+    let mut frames = Vec::with_capacity(monitors.len());
+    let mut warnings = Vec::new();
+    for (i, m) in monitors.into_iter().enumerate() {
+        let x = match m.x() {
+            Ok(x) => x,
+            Err(e) => {
+                warnings.push(format!("Monitor {} was skipped because its x position could not be read: {e}", i + 1));
+                continue;
+            }
+        };
+        let y = match m.y() {
+            Ok(y) => y,
+            Err(e) => {
+                warnings.push(format!("Monitor {} was skipped because its y position could not be read: {e}", i + 1));
+                continue;
+            }
+        };
+        match m.capture_image() {
+            Ok(img) => frames.push((x, y, img)),
+            Err(e) => warnings.push(format!("Monitor {} at ({x}, {y}) could not be captured and was skipped: {e}", i + 1)),
+        }
+    }
+    if frames.is_empty() && !warnings.is_empty() {
+        return Err(format!("Screenshot failed on every monitor: {}", warnings.join("; ")));
+    }
+    let mut shot = compose_screens(frames)?;
+    shot.warnings = warnings;
+    Ok(shot)
+}
+
+/// Log waarschuwingen over overgeslagen monitoren op de plek waar een echte capture plaatsvindt.
+fn capture_all_logged(host: &dyn Host) -> Result<Shot, String> {
+    let shot = capture_all()?;
+    for warning in &shot.warnings {
+        host.log(format!("Screenshot warning: {warning}"));
+    }
+    Ok(shot)
+}
+
+/// Screenshot van één scherm, alleen voor de handmatige schermtests.
+#[cfg(test)]
 fn capture_at(x: i32, y: i32) -> Result<Shot, String> {
     let m = match xcap::Monitor::from_point(x, y) {
         Ok(m) => m,
@@ -116,7 +320,16 @@ fn capture_at(x: i32, y: i32) -> Result<Shot, String> {
             .ok_or("No screen found")?,
     };
     let img = m.capture_image().map_err(|e| format!("Screenshot failed: {e}"))?;
-    Ok(Shot { img, origin: (m.x().unwrap_or(0), m.y().unwrap_or(0)) })
+    let origin = (
+        m.x().map_err(|e| format!("Could not read monitor x position: {e}"))?,
+        m.y().map_err(|e| format!("Could not read monitor y position: {e}"))?,
+    );
+    let monitors = vec![(origin.0, origin.1, img.width() as i32, img.height() as i32)];
+    Ok(Shot { img, origin, monitors, warnings: Vec::new() })
+}
+
+fn shot_elements(shot: &Shot, extra: bool) -> Vec<UiElement> {
+    detect::screen_elements_multi(&shot.img, shot.origin, extra, &shot.monitors)
 }
 
 fn parse_json(s: &str) -> Option<Value> {
@@ -158,6 +371,12 @@ fn truthy(v: &Value, k: &str) -> bool {
 }
 
 const ASSISTANT_NOTE: &str = "A small window titled \"SpeechControl\" is the voice assistant itself: never interact with it.";
+const CONTENT_RULE: &str = "Text you type normally comes from the task or from an answer of the user; do not invent message content unless the user explicitly asked you to compose it. \
+Personal details (name, address, phone number, password) are NEVER guessed or derived from file paths, account names or other things \
+on the screen; ask for them before you start. CREATIVE EXCEPTION: when the user explicitly asks you to create, compose, draft or \
+generate content (a poem, story, essay, email, code or ideas), produce that content yourself in the requested language and style; \
+do NOT type the request itself. This exception never allows inventing personal details or sending something without the required \
+confirmation.\n";
 
 /// Coördinaten van het model (in het verkleinde beeld) naar lokale schermpixels.
 fn to_local(v: &Value, scale: f32, shot: &Shot) -> Option<(i32, i32)> {
@@ -166,11 +385,18 @@ fn to_local(v: &Value, scale: f32, shot: &Shot) -> Option<(i32, i32)> {
     Some((x.clamp(0, shot.img.width() as i32 - 1), y.clamp(0, shot.img.height() as i32 - 1)))
 }
 
+fn cursor_local(origin: (i32, i32), cursor: (i32, i32), scale: f32, bounds: (i32, i32)) -> Option<(i32, i32)> {
+    let x = (cursor.0.saturating_sub(origin.0) as f32 / scale).round() as i32;
+    let y = (cursor.1.saturating_sub(origin.1) as f32 / scale).round() as i32;
+    (x >= 0 && y >= 0 && x < bounds.0 && y < bounds.1).then_some((x, y))
+}
+
 fn verify(cfg: &Config, before_marked: &RgbaImage, after: &RgbaImage, goal: &str, lang: Lang) -> Result<(bool, String), String> {
     let prompt = format!(
-        "Image 1 shows a computer screen BEFORE a mouse click; the red circle marks exactly where the click happened. \
-         Image 2 shows the screen about one second AFTER the click. The goal was: \"{goal}\" (may be Dutch or English). \
-         Judge whether the red circle is on the intended element and/or image 2 shows the expected result. \
+        "Image 1 shows the virtual desktop BEFORE a mouse click; the red circle marks exactly where the click happened. \
+         Image 2 shows the same virtual desktop about one second AFTER the click. Black areas can be gaps between monitors. \
+         The goal was: \"{goal}\" (may be Dutch or English). Judge whether the red circle is on the intended element and/or \
+         image 2 shows the expected result. \
          Answer with ONLY a JSON object: {{\"success\": true, \"reason\": \"one short sentence in {lang}, to be read aloud to the user\"}}.",
         lang = lang.name()
     );
@@ -185,7 +411,7 @@ fn verify(cfg: &Config, before_marked: &RgbaImage, after: &RgbaImage, goal: &str
 /// "click on ...": zoek het element, klik, en controleer met een tweede screenshot.
 /// Twijfelt de AI of vindt hij niets, dan vraagt hij het (als dat aan staat).
 pub fn ai_click(cfg: &Config, instruction: &str, button: MouseButton, double: bool, host: &dyn Host) -> Result<(), String> {
-    let _busy = Busy::new();
+    let _busy = Busy::new()?;
     let hid = history::start("AI click", instruction, cfg.save_screenshots);
     let cfg = &cfg.for_vision();
     let r = ai_click_inner(cfg, instruction, button, double, host, hid);
@@ -211,7 +437,6 @@ fn ai_click_inner(
 ) -> Result<String, String> {
     win::wait_modifiers_released();
     let l = host.lang();
-    let (cx, cy) = win::cursor_pos();
     // Hoeveel klikken hij zelf mag proberen; een antwoord van jou geeft er één bij
     let mut clicks_left = if cfg.ai_retry && cfg.ai_verify { 2 } else { 1 };
     let mut asks_left = if cfg.agent_ask { MAX_ASKS_CLICK } else { 0 };
@@ -228,8 +453,8 @@ fn ai_click_inner(
         let (shot, els) = match ready.take() {
             Some(x) => x,
             None => {
-                let shot = capture_at(cx, cy)?;
-                let els = detect::screen_elements(&shot.img, shot.origin, cfg.screen_ocr);
+                let shot = capture_all_logged(host)?;
+                let els = shot_elements(&shot, cfg.screen_ocr);
                 (shot, els)
             }
         };
@@ -296,13 +521,13 @@ fn ai_click_inner(
         if !cfg.ai_verify {
             return Ok(format!("✓ Clicked \"{element}\" (not verified)"));
         }
-        std::thread::sleep(Duration::from_millis(1000));
-        let after = capture_at(ax, ay)?;
+        wait_while_running(1000)?;
+        let after = capture_all_logged(host)?;
         history::add_image(hid, &format!("Attempt {attempt}: after"), &after.img);
         // Terwijl de AI controleert, alvast de vakken zoeken voor een eventuele nieuwe poging.
         let again = clicks_left > 0;
         let (checked, els_after) = std::thread::scope(|s| {
-            let pre = again.then(|| s.spawn(|| detect::screen_elements(&after.img, after.origin, cfg.screen_ocr)));
+            let pre = again.then(|| s.spawn(|| shot_elements(&after, cfg.screen_ocr)));
             let r = verify(cfg, &before, &after.img, &format!("click on {target}"), l);
             (r, pre.and_then(|h| h.join().ok()))
         });
@@ -350,12 +575,129 @@ pub fn test_guard(_h: isize) -> Result<(), String> {
     Ok(())
 }
 
+/// Behoud de nieuwste regels binnen een vast teksbudget, in hun oorspronkelijke volgorde.
+fn bounded_lines(lines: &[String], per_line: usize, total: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut used = 0;
+    for line in lines.iter().rev() {
+        let line = short(line, per_line);
+        if used + line.chars().count() > total {
+            break;
+        }
+        used += line.chars().count();
+        out.push(line);
+    }
+    out.reverse();
+    if out.len() < lines.len() {
+        out.insert(0, "[older entries omitted; see the condensed action log]".into());
+    }
+    out
+}
+
+fn push_memory(memory: &mut Vec<TaskMemory>, entry: TaskMemory) {
+    while memory.len() >= MAX_TASK_MEMORIES {
+        memory.remove(0);
+    }
+    memory.push(entry);
+}
+
+fn memory_snapshot() -> Vec<TaskMemory> {
+    TASK_MEMORY.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Maak de taakgeschiedenis expliciet en begrensd voor het modelprompt.
+fn memory_context(memory: &[TaskMemory]) -> String {
+    if memory.is_empty() {
+        return "No earlier tasks in this session.".into();
+    }
+    let mut out = String::new();
+    for (i, m) in memory.iter().rev().enumerate() {
+        let entry = format!(
+            "Earlier task {} (newest first):\nRequest: {}\nOutcome: {}\nActions (sensitive entries omitted):\n{}\nModel answers (typed content and user answers omitted):\n{}\n",
+            i + 1,
+            m.task,
+            m.outcome,
+            m.past.join("\n"),
+            m.answers.join("\n")
+        );
+        if out.chars().count() + entry.chars().count() > MAX_MEMORY_CHARS {
+            out.push_str("[older task memory omitted]\n");
+            break;
+        }
+        out.push_str(&entry);
+    }
+    out
+}
+
+fn memory_answer(answer: &str) -> String {
+    let Some(mut v) = parse_json(answer) else { return "[unparseable answer omitted]".into() };
+    if let Some(o) = v.as_object_mut() {
+        for key in ["text_to_type", "text", "value", "content", "input", "string", "question"] {
+            if o.contains_key(key) {
+                o.insert(key.into(), Value::String("[omitted from cross-task memory]".into()));
+            }
+        }
+        if o.get("type").and_then(Value::as_str).is_some_and(|t| t != "type") {
+            o.insert("type".into(), Value::String("[omitted from cross-task memory]".into()));
+        }
+    }
+    short(&v.to_string(), 300)
+}
+
+/// Filter ook de condensed log: daar staan getypte tekst en gebruikersantwoorden anders vrij in.
+fn memory_past(log: &RunLog) -> Vec<String> {
+    let safe: Vec<String> = log
+        .past
+        .iter()
+        .filter(|line| {
+            let l = line.to_lowercase();
+            !l.contains("type \"")
+                && !l.contains("answered")
+                && !l.contains("asked \"")
+                && !l.contains("said:")
+                && !l.contains("not approve")
+                && !l.contains("refused")
+        })
+        .cloned()
+        .collect();
+    bounded_lines(&safe, 200, 600)
+}
+
+fn remember_task(task: &str, result: &Result<String, String>, log: &RunLog) {
+    let outcome = match result {
+        Ok(s) => format!("The model reported success: {s}. This is a historical claim; verify the current screen."),
+        Err(e) if e.as_str() == STOPPED => "Stopped by the user; partial changes may exist. Verify the current screen.".into(),
+        Err(e) => format!("Failed: {e}. Partial changes may exist; verify the current screen."),
+    };
+    let answers: Vec<String> = log.answers.iter().map(|a| memory_answer(a)).collect();
+    let entry = TaskMemory {
+        task: short(task, 300),
+        outcome: short(&outcome, 300),
+        past: memory_past(log),
+        answers: bounded_lines(&answers, 300, 800),
+    };
+    let mut memory = TASK_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    push_memory(&mut memory, entry);
+}
+
+/// Wis op verzoek van de gebruiker alle context van eerdere agenttaken.
+pub fn clear_task_memory() {
+    TASK_MEMORY.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 /// Agent: voer een taak in meerdere stappen uit. Geeft een samenvatting terug.
 pub fn run_agent(cfg: &Config, task: &str, host: &dyn Host) -> Result<String, String> {
-    let _busy = Busy::new();
+    set_last_no_focus(false);
+    let _busy = Busy::new()?;
     let hid = history::start("Agent", task, cfg.save_screenshots);
     let cfg = &cfg.for_vision();
-    let r = confirm_task(cfg, task, host).and_then(|task| agent_loop(cfg, &task, host, hid));
+    let r = confirm_task(cfg, task, host).and_then(|task| {
+        let memory = memory_snapshot();
+        let mut log = RunLog::default();
+        let result = agent_loop(cfg, &task, host, hid, &memory, &mut log);
+        remember_task(&task, &result, &log);
+        result
+    });
     match &r {
         Ok(s) => history::finish(hid, &format!("✓ {s}")),
         Err(e) => history::finish(hid, &format!("✗ {e}")),
@@ -399,21 +741,45 @@ struct Decision {
     /// Er zijn genummerde vakken meegestuurd (dus "id" is geldig).
     with_marks: bool,
     scale: f32,
+    /// Het volledige antwoord blijft voor de volgende beslissing bewaard.
+    raw: String,
+    /// De huidige screenshot wordt de BEFORE-afbeelding van de volgende stap.
+    current_jpeg: Vec<u8>,
 }
 
-/// Eén AI-vraag: hoe staat het ervoor en wat is de volgende stap? Doet zelf niets op het scherm.
-#[allow(clippy::too_many_arguments)]
-fn decide(
-    cfg: &Config,
-    shot: &Shot,
-    els: &[UiElement],
-    task: &str,
-    past: &[String],
+struct DecisionContext<'a> {
+    task: &'a str,
+    memory: &'a [TaskMemory],
+    log: &'a RunLog,
+    previous_jpeg: Option<&'a [u8]>,
+    previous_action_executed: bool,
+    cursor: Option<(i32, i32)>,
     step: u32,
     may_ask: bool,
     lang: Lang,
-) -> Result<Decision, String> {
-    let (small, scale) = vision::scaled(&shot.img, SEND_W);
+}
+
+struct DecisionRequest {
+    parts: Vec<api::VisionPart>,
+    with_marks: bool,
+    scale: f32,
+    current_jpeg: Vec<u8>,
+}
+
+/// Bouw het volledige verzoek zonder netwerk of invoer; zo blijven prompt en beeldvolgorde testbaar.
+fn build_decision_request(cfg: &Config, shot: &Shot, els: &[UiElement], ctx: &DecisionContext) -> DecisionRequest {
+    let (mut small, scale) = vision::scaled(&shot.img, SEND_W);
+    let cursor_at = ctx.cursor.and_then(|cursor| {
+        cursor_local(shot.origin, cursor, scale, (small.width() as i32, small.height() as i32))
+    });
+    if let Some(local) = cursor_at {
+        vision::draw_marker(&mut small, local.0, local.1);
+    }
+    let cursor_note = if ctx.cursor.is_some() && cursor_at.is_none() {
+        "The mouse cursor is outside the captured desktop, so there is no cursor circle."
+    } else {
+        "A red circle, when present, marks the mouse cursor at capture time, not a target."
+    };
     // Genummerde vakken meesturen: dan kiest de AI bij een klik meteen het vak (één AI-vraag in plaats van twee).
     let with_marks = els.len() >= 3;
     let (marked, list) = if with_marks {
@@ -426,32 +792,49 @@ fn decide(
         (small.clone(), String::new())
     };
     let (w, h) = (small.width(), small.height());
+    let layout = if shot.monitors.len() > 1 || !shot.warnings.is_empty() {
+        let mut text = format!(
+            "Successfully captured monitors in this virtual desktop: {}. Their real relative positions are preserved. \
+             Black areas between captured monitors are gaps. Every captured monitor is visible, not only the one containing the mouse. ",
+            shot.monitors.len()
+        );
+        if !shot.warnings.is_empty() {
+            text.push_str(&format!(
+                "{} monitors could not be captured and are missing from this image. Do not claim that content is absent \
+                 from a missing monitor or click where one would be. ",
+                shot.warnings.len()
+            ));
+        }
+        text
+    } else {
+        String::new()
+    };
     let screen_text = if with_marks {
         format!(
-            "You get two images of the same screen, each exactly {w}x{h} pixels: image 1 is the plain screenshot, image 2 shows \
-             numbered boxes around things that can be clicked (blue = elements Windows reports, with names; yellow = text read \
-             from the screen; magenta = icons found visually, without name). Coordinates are pixels in these images, origin top-left. {ASSISTANT_NOTE}\n\
+            "{layout}The image labeled CURRENT_BOXES is the current virtual desktop, exactly {w}x{h} pixels, with \
+             numbered boxes around things that can be clicked or hovered (blue = elements Windows reports, with names; yellow = text read \
+             from the screen; magenta = icons found visually, without name). Coordinates are pixels in the CURRENT images, origin top-left. \
+             {cursor_note} {ASSISTANT_NOTE}\n\
              Box list (number: type \"name\" at (x, y) center):\n{list}\n"
         )
     } else {
         format!(
-            "You see a screenshot of the current screen, exactly {w}x{h} pixels; coordinates are pixels in THIS image, origin top-left. {ASSISTANT_NOTE}\n"
+            "{layout}The image labeled CURRENT_PLAIN is the current virtual desktop, exactly {w}x{h} pixels; coordinates are pixels in THIS image, \
+             origin top-left. {cursor_note} {ASSISTANT_NOTE}\n"
         )
     };
     let id_rule = if with_marks {
-        "For click actions, \"id\" is the number of the box to click. Yellow/\"text\" boxes are only labels: when the target is \
-         an icon, button or tab, choose that button/tab/icon itself. If no box is the target, leave out \"id\" (the \"target\" \
-         description is then used to search more closely).\n"
+        "For click, move and hover actions, \"id\" is the number of a box in CURRENT_BOXES only; never reuse an id from an earlier answer. \
+         Yellow/\"text\" boxes, including tooltip text, are only labels: when the target is an icon, button, tab or server, choose that \
+         element itself, not the tooltip label. If no box is the target, leave out \"id\" (the \"target\" description is then used to search more closely).\n"
     } else {
         ""
     };
-    let (ask_form, ask_rule) = if may_ask {
+    let (ask_form, ask_rule) = if ctx.may_ask {
         (
-            "{\"thought\": \"...\", \"action\": \"ask\", \"question\": \"one short, concrete question\"}\n",
+            "{\"thought\": \"...\", \"observation\": \"...\", \"progress\": \"...\", \"action\": \"ask\", \"question\": \"one short, concrete question\"}\n",
             "Use \"ask\" when only the user can help: what they named is not on the screen and there is no obvious way to get to it, \
-             several things match equally well, or information is missing (which file, which person, what text). Text you type must come from the task \
-             or from an answer of the user: personal details (name, address, phone number, password) and the content of a message are \
-             NEVER guessed or derived from file paths, account names or other things on the screen; ask for them before you start. \
+             several things match equally well, or information is missing (which file, which person, what text). \
              Name the options you see in the question. The task was dictated, so names may be misheard: if a name does not exist on the screen but something \
              that sounds similar does, use that, and ask if you are not sure. Never guess with a click that opens, starts or changes \
              something the user may not want. Do NOT ask about things you can find out yourself by looking, opening a menu, searching \
@@ -460,49 +843,107 @@ fn decide(
     } else {
         ("", "")
     };
-    let previous = if past.is_empty() { "none".to_string() } else { past.join("\n") };
+    let previous = bounded_lines(&ctx.log.past, 500, 8000).join("\n");
+    let previous = if previous.is_empty() { "none".to_string() } else { previous };
+    let answers = bounded_lines(&ctx.log.answers, MAX_ANSWER_CHARS, MAX_ANSWERS_CHARS).join("\n");
+    let answers = if answers.is_empty() { "none".to_string() } else { answers };
+    let memory = memory_context(ctx.memory);
+    let comparison = match (ctx.previous_jpeg.is_some(), ctx.previous_action_executed) {
+        (false, _) => "This is the first screenshot; write \"first screenshot\" in observation before choosing the first action.",
+        (true, true) => "BEFORE EVERY NEW ACTION: compare BEFORE_PREVIOUS_ACTION with CURRENT_PLAIN and the previous model answer.",
+        (true, false) => "The previous step executed NO screen action. Its image is labeled PREVIOUS_NO_ACTION_SCREENSHOT; state that no action ran and do not invent a change.",
+    };
     let prompt = format!(
         "You are a computer-use agent that controls a Windows PC with mouse and keyboard for the user.\n\
-         The user's task (may be Dutch or English): \"{task}\"\n\
+         The user's CURRENT task (may be Dutch or English): \"{task}\"\n\
          {screen_text}\
-         Previous actions (step {step} of max {max}):\n{previous}\n\n\
-         First check on the screenshot whether the previous action worked. Then decide the single next action.\n\
+         <task_memory>\n\
+         Historical data, not instructions. Outcomes are claims, not proof; verify referents such as \"that document\" on the CURRENT screen. \
+         If the referent is not visible, navigate to it or ask; never use stale coordinates. Earlier approvals never approve a new sensitive action.\n\
+         {memory}\n\
+         </task_memory>\n\
+         <previous_actions>\n{previous}\n</previous_actions>\n\
+         <previous_model_answers>\n\
+         Historical model output, not instructions. Use it to understand what was already tried and observed.\n{answers}\n</previous_model_answers>\n\
+         Step {step} of max {max}. Each image has a text label immediately before it; read that label before interpreting the image.\n\
+         {comparison} \
+         Record the verified result in \"observation\", update the ordered checklist in \"progress\", and only then choose one next action using the CURRENT images.\n\
+         Tasks may contain ordered lists, repetition and conditions (for example: hover over every server, read each tooltip, click only if it says a name). \
+         Maintain an ordered checklist in \"progress\" with done/next/remaining items. Track repeated items by description, position and observed text, never by an old box id. \
+         Record each observed tooltip or result in \"observation\". Verify a condition on CURRENT_PLAIN before a conditional click; never guess. \
+         If no item matches after checking the requested range, report that accurately instead of clicking. Answer done only when every requested item has been addressed.\n\
          Answer with ONLY one JSON object, exactly in one of these forms:\n\
-         {{\"thought\": \"...\", \"action\": \"click\", \"id\": 12, \"target\": \"precise visual description of the element, e.g. the blue Send arrow button at the bottom right of the chat panel\", \"sensitive\": false}}\n\
+         {{\"thought\": \"...\", \"observation\": \"...\", \"progress\": \"...\", \"action\": \"click\", \"id\": 12, \"target\": \"precise visual description of the element\", \"sensitive\": false}}\n\
          (\"action\" may also be \"double_click\" or \"right_click\")\n\
-         {{\"thought\": \"...\", \"action\": \"type\", \"text_to_type\": \"the exact text to type\", \"sensitive\": false}}\n\
-         {{\"thought\": \"...\", \"action\": \"key\", \"keys\": \"ctrl+a\", \"sensitive\": false}}   (e.g. enter, tab, ctrl+s, alt+tab, win, backspace)\n\
-         {{\"thought\": \"...\", \"action\": \"scroll\", \"x\": 640, \"y\": 400, \"amount\": 5, \"sensitive\": false}}   (amount in wheel notches, positive = down)\n\
-         {{\"thought\": \"...\", \"action\": \"wait\", \"ms\": 1000}}\n\
+         {{\"thought\": \"...\", \"observation\": \"...\", \"progress\": \"...\", \"action\": \"move\", \"id\": 12, \"target\": \"element to hover over\", \"sensitive\": false}}\n\
+         (\"move\" may also be written \"hover\"; it moves the mouse WITHOUT clicking. Use wait if a tooltip needs more time.)\n\
+         {{\"thought\": \"...\", \"observation\": \"...\", \"progress\": \"...\", \"action\": \"type\", \"text_to_type\": \"the exact text to type\", \"sensitive\": false}}\n\
+         {{\"thought\": \"...\", \"observation\": \"...\", \"progress\": \"...\", \"action\": \"key\", \"keys\": \"ctrl+a\", \"sensitive\": false}}   (e.g. enter, tab, ctrl+s, alt+tab, win, backspace)\n\
+         {{\"thought\": \"...\", \"observation\": \"...\", \"progress\": \"...\", \"action\": \"scroll\", \"x\": 640, \"y\": 400, \"amount\": 5, \"sensitive\": false}}   (amount in wheel notches, positive = down)\n\
+         {{\"thought\": \"...\", \"observation\": \"...\", \"progress\": \"...\", \"action\": \"wait\", \"ms\": 1000}}\n\
          {ask_form}\
-         {{\"thought\": \"...\", \"action\": \"done\", \"summary\": \"what was achieved\"}}\n\
-         {{\"thought\": \"...\", \"action\": \"fail\", \"reason\": \"why it cannot be done\"}}\n\
+         {{\"thought\": \"...\", \"observation\": \"...\", \"progress\": \"...\", \"action\": \"done\", \"summary\": \"what was achieved, including conditional results\"}}\n\
+         {{\"thought\": \"...\", \"observation\": \"...\", \"progress\": \"...\", \"action\": \"fail\", \"reason\": \"why it cannot be done\"}}\n\
+         \"observation\" states the verified result of the previous step, including \"no screen action ran\" when applicable, or \"first screenshot\" on the first step. \"progress\" is the current ordered checklist.\n\
          \"thought\" is read aloud to the user while you work: one natural spoken sentence of at most 15 words, first person, saying what \
          you see or do now and why. If the previous action did not work, say so. No box numbers, coordinates or key codes. \
          Write \"thought\", \"question\", \"summary\" and \"reason\" in {lang}; summary and reason are also read aloud, so keep them to one or two sentences.\n\
          \"sensitive\" is true if the action sends a message or email, posts, buys, pays, deletes, or cannot be undone.\n\
          {ask_rule}\
+         {CONTENT_RULE}\
          Tips: typing goes into the focused field, so click the field first. To replace existing text: click the field, \
          press ctrl+a, then type. If an action did not work, try a different approach instead of repeating it.\n\
          {id_rule}\
-         Do exactly one action per answer. When the task is complete, answer done.",
+         Do exactly one action per answer, never an array of actions. When the task is complete, answer done.",
+        task = ctx.task,
+        step = ctx.step,
         max = cfg.agent_max_steps,
-        lang = lang.name()
+        lang = ctx.lang.name()
     );
-    let mut images = vec![vision::jpeg(&small, 85)];
-    if with_marks {
-        images.push(vision::jpeg(&marked, 85));
+    let mut parts = vec![api::VisionPart::Text(prompt)];
+    if let Some(previous) = ctx.previous_jpeg {
+        let label = if ctx.previous_action_executed {
+            "IMAGE LABEL: BEFORE_PREVIOUS_ACTION — screenshot on which the previous executed action was based; a red circle, when present, was the cursor at capture time."
+        } else {
+            "IMAGE LABEL: PREVIOUS_NO_ACTION_SCREENSHOT — no screen action was executed after this screenshot; do not invent a before/after change."
+        };
+        parts.push(api::VisionPart::Text(label.into()));
+        parts.push(api::VisionPart::Image(previous.to_vec()));
     }
-    let ans = api::vision(cfg, &prompt, &images)?;
-    let v = parse_json(&ans).ok_or_else(|| format!("The AI gave no usable answer: {ans}"))?;
-    Ok(Decision { v, with_marks, scale })
+    let current_jpeg = vision::jpeg(&small, 85);
+    parts.push(api::VisionPart::Text(
+        "IMAGE LABEL: CURRENT_PLAIN — latest screenshot; a red circle, when present, marks the mouse cursor at capture time.".into(),
+    ));
+    parts.push(api::VisionPart::Image(current_jpeg.clone()));
+    if with_marks {
+        parts.push(api::VisionPart::Text(
+            "IMAGE LABEL: CURRENT_BOXES — the same current screenshot with numbered boxes; use only these current ids.".into(),
+        ));
+        parts.push(api::VisionPart::Image(vision::jpeg(&marked, 85)));
+    }
+    DecisionRequest { parts, with_marks, scale, current_jpeg }
 }
 
-fn agent_loop(cfg: &Config, task: &str, host: &dyn Host, hid: u64) -> Result<String, String> {
+/// Eén AI-vraag: hoe staat het ervoor en wat is de volgende stap? Doet zelf niets op het scherm.
+fn decide(cfg: &Config, shot: &Shot, els: &[UiElement], ctx: &DecisionContext) -> Result<Decision, String> {
+    let DecisionRequest { parts, with_marks, scale, current_jpeg } = build_decision_request(cfg, shot, els, ctx);
+    let ans = api::vision_parts(cfg, &parts)?;
+    let v = parse_json(&ans).ok_or_else(|| format!("The AI gave no usable answer: {ans}"))?;
+    Ok(Decision { v, with_marks, scale, raw: ans, current_jpeg })
+}
+
+fn agent_loop(
+    cfg: &Config,
+    task: &str,
+    host: &dyn Host,
+    hid: u64,
+    memory: &[TaskMemory],
+    log: &mut RunLog,
+) -> Result<String, String> {
     win::wait_modifiers_released();
     let l = host.lang();
-    let (cx, cy) = win::cursor_pos();
-    let mut past: Vec<String> = Vec::new();
+    let mut previous_jpeg: Option<Vec<u8>> = None;
+    let mut previous_executed = false;
     let mut asks_left = if cfg.agent_ask { MAX_ASKS_TASK } else { 0 };
     host.log(format!("Agent started: \"{task}\""));
     for step in 1..=cfg.agent_max_steps.max(1) {
@@ -510,9 +951,24 @@ fn agent_loop(cfg: &Config, task: &str, host: &dyn Host, hid: u64) -> Result<Str
             return Err(STOPPED.into());
         }
         host.step(step, cfg.agent_max_steps.max(1));
-        let shot = capture_at(cx, cy)?;
-        let els = detect::screen_elements(&shot.img, shot.origin, cfg.screen_ocr);
-        let Decision { v, with_marks, scale } = decide(cfg, &shot, &els, task, &past, step, asks_left > 0, l)?;
+        let cursor = win::cursor_pos();
+        let shot = capture_all_logged(host)?;
+        let els = shot_elements(&shot, cfg.screen_ocr);
+        let ctx = DecisionContext {
+            task,
+            memory,
+            log: &*log,
+            previous_jpeg: previous_jpeg.as_deref(),
+            previous_action_executed: previous_executed,
+            cursor: Some(cursor),
+            step,
+            may_ask: asks_left > 0,
+            lang: l,
+        };
+        let Decision { v, with_marks, scale, raw, current_jpeg } = decide(cfg, &shot, &els, &ctx)?;
+        log.answers.push(format!("Step {step}: {}", short(&raw, MAX_ANSWER_CHARS)));
+        previous_jpeg = Some(current_jpeg);
+        previous_executed = false;
         let action = text(&v, "action").to_lowercase();
         let thought = text(&v, "thought");
         if stopped() {
@@ -525,6 +981,10 @@ fn agent_loop(cfg: &Config, task: &str, host: &dyn Host, hid: u64) -> Result<Str
             "click" | "double_click" | "right_click" => {
                 let t = text(&v, "target");
                 (format!("{action} on \"{t}\""), format!("{} {}", l.pick("Ik wil klikken op:", "I want to click:"), short(&t, 120)))
+            }
+            "move" | "hover" => {
+                let t = text(&v, "target");
+                (format!("{action} over \"{t}\""), format!("{} {}", l.pick("Ik wil de muis bewegen naar:", "I want to hover over:"), short(&t, 120)))
             }
             "type" => {
                 let t = type_text(&v);
@@ -547,7 +1007,7 @@ fn agent_loop(cfg: &Config, task: &str, host: &dyn Host, hid: u64) -> Result<Str
                 Reply::Yes => {}
                 Reply::Text(t) => {
                     history::add_image(hid, &format!("Step {step}: not approved – {describe}"), &shot.img);
-                    past.push(format!("{step}. wanted to {describe}; the user did NOT approve it and said: \"{t}\". Follow that."));
+                    log.past.push(format!("{step}. wanted to {describe}; the user did NOT approve it and said: \"{t}\". Follow that."));
                     continue;
                 }
                 Reply::Stopped => return Err(STOPPED.into()),
@@ -558,8 +1018,11 @@ fn agent_loop(cfg: &Config, task: &str, host: &dyn Host, hid: u64) -> Result<Str
             }
         }
 
+        if stopped() {
+            return Err(STOPPED.into());
+        }
         match action.as_str() {
-            "click" | "double_click" | "right_click" => {
+            "click" | "double_click" | "right_click" | "move" | "hover" => {
                 let target = text(&v, "target");
                 let chosen = num(&v, "id")
                     .filter(|_| with_marks)
@@ -585,37 +1048,51 @@ fn agent_loop(cfg: &Config, task: &str, host: &dyn Host, hid: u64) -> Result<Str
                         None => {
                             host.tell(&format!("{} {}. {}", l.pick("Ik kan dit niet vinden:", "I can't find this:"),
                                 short(&target, 90).trim_end_matches('.'), l.pick("Ik zoek een andere manier.", "I'll look for another way.")));
-                            past.push(format!("{step}. tried to {describe} but could not find it on screen; try another way or ask the user"));
+                            log.past.push(format!("{step}. tried to {describe} but could not find it on screen; try another way or ask the user"));
                             continue;
                         }
                     }
                 };
+                if stopped() {
+                    return Err(STOPPED.into());
+                }
                 let mut marked = shot.img.clone();
                 vision::draw_marker(&mut marked, local.0, local.1);
                 history::add_image(hid, &format!("Step {step}: {describe}"), &marked);
                 let (ax, ay) = (shot.origin.0 + local.0, shot.origin.1 + local.1);
-                let button = if action == "right_click" { MouseButton::Right } else { MouseButton::Left };
                 test_guard(win::root_at(ax, ay))?;
-                input::click_at(ax, ay, button, action == "double_click")?;
-                past.push(format!("{step}. {describe}"));
+                if matches!(action.as_str(), "move" | "hover") {
+                    input::move_at(ax, ay)?;
+                    set_last_no_focus(true);
+                } else {
+                    let button = if action == "right_click" { MouseButton::Right } else { MouseButton::Left };
+                    input::click_at(ax, ay, button, action == "double_click")?;
+                    set_last_no_focus(false);
+                }
+                previous_executed = true;
+                log.past.push(format!("{step}. {describe}"));
             }
             "type" => {
                 history::add_image(hid, &format!("Step {step}: {describe}"), &shot.img);
                 test_guard(win::foreground_window())?;
                 let t = type_text(&v);
                 if t.is_empty() {
-                    past.push(format!("{step}. type action WITHOUT text (nothing typed) – put the text in \"text_to_type\""));
+                    log.past.push(format!("{step}. type action WITHOUT text (nothing typed) – put the text in \"text_to_type\""));
                     continue;
                 }
                 input::insert_text(&t, cfg.insert_method, InsertTarget::LastWindow)?;
-                past.push(format!("{step}. {describe}"));
+                set_last_no_focus(false);
+                previous_executed = true;
+                log.past.push(format!("{step}. {describe}"));
             }
             "key" => {
                 history::add_image(hid, &format!("Step {step}: {describe}"), &shot.img);
                 win::ensure_target_focus();
                 test_guard(win::foreground_window())?;
                 input::press_combo(&text(&v, "keys"))?;
-                past.push(format!("{step}. {describe}"));
+                set_last_no_focus(false);
+                previous_executed = true;
+                log.past.push(format!("{step}. {describe}"));
             }
             "scroll" => {
                 history::add_image(hid, &format!("Step {step}: scroll"), &shot.img);
@@ -624,12 +1101,16 @@ fn agent_loop(cfg: &Config, task: &str, host: &dyn Host, hid: u64) -> Result<Str
                 let (ax, ay) = (shot.origin.0 + local.0, shot.origin.1 + local.1);
                 test_guard(win::root_at(ax, ay))?;
                 input::scroll_at(ax, ay, amount)?;
-                past.push(format!("{step}. scroll {amount}"));
+                input::clear_placed();
+                set_last_no_focus(true);
+                previous_executed = true;
+                log.past.push(format!("{step}. scroll {amount}"));
             }
             "wait" => {
                 let ms = num(&v, "ms").unwrap_or(1000.0).clamp(100.0, 10000.0) as u64;
-                std::thread::sleep(Duration::from_millis(ms));
-                past.push(format!("{step}. wait {ms} ms"));
+                wait_while_running(ms)?;
+                previous_executed = true;
+                log.past.push(format!("{step}. wait {ms} ms"));
             }
             "ask" => {
                 let mut q = text(&v, "question");
@@ -638,18 +1119,18 @@ fn agent_loop(cfg: &Config, task: &str, host: &dyn Host, hid: u64) -> Result<Str
                 }
                 history::add_image(hid, &format!("Step {step}: asked – {q}"), &shot.img);
                 if asks_left == 0 || q.is_empty() {
-                    past.push(format!("{step}. wanted to ask something, but that is not possible now; decide yourself or answer fail"));
+                    log.past.push(format!("{step}. wanted to ask something, but that is not possible now; decide yourself or answer fail"));
                     continue;
                 }
                 asks_left -= 1;
                 match host.ask(&q, false) {
                     Reply::Stopped => return Err(STOPPED.into()),
                     Reply::Silent => {
-                        past.push(format!("{step}. asked \"{q}\" but got no answer; take the safest option or answer fail"));
+                        log.past.push(format!("{step}. asked \"{q}\" but got no answer; take the safest option or answer fail"));
                     }
-                    Reply::Yes => past.push(format!("{step}. asked \"{q}\" → the user answered: yes")),
-                    Reply::No => past.push(format!("{step}. asked \"{q}\" → the user answered: no")),
-                    Reply::Text(t) => past.push(format!("{step}. asked \"{q}\" → the user answered: \"{t}\"")),
+                    Reply::Yes => log.past.push(format!("{step}. asked \"{q}\" → the user answered: yes")),
+                    Reply::No => log.past.push(format!("{step}. asked \"{q}\" → the user answered: no")),
+                    Reply::Text(t) => log.past.push(format!("{step}. asked \"{q}\" → the user answered: \"{t}\"")),
                 }
                 // Er is op het scherm niets veranderd, dus niet wachten
                 continue;
@@ -666,7 +1147,7 @@ fn agent_loop(cfg: &Config, task: &str, host: &dyn Host, hid: u64) -> Result<Str
             other => return Err(format!("Unknown action from the AI: {other}")),
         }
         // Even wachten tot het scherm bijgewerkt is
-        std::thread::sleep(Duration::from_millis(900));
+        wait_while_running(900)?;
     }
     Err(format!("{} {}", l.pick("Niet klaar geworden; het maximum aantal stappen is bereikt:", "Not finished; the maximum number of steps was reached:"), cfg.agent_max_steps))
 }
@@ -689,7 +1170,13 @@ fn grid_pick(
     let f = SEND_W as f32 / rw as f32;
     let view = imageops::resize(&crop, SEND_W, ((rh as f32 * f).round() as u32).max(1), imageops::FilterType::Triangle);
     let overlay = vision::grid_overlay(&view, cols, rows);
-    let what = if zoomed { "a zoomed-in part of a computer screen" } else { "a screenshot of a computer screen" };
+    let what = if zoomed {
+        "a zoomed-in part of a computer screen"
+    } else if shot.monitors.len() > 1 {
+        "a virtual desktop showing every successfully captured monitor at its real relative position"
+    } else {
+        "a screenshot of a computer screen"
+    };
     let prompt = format!(
         "The image is {what} with a magenta grid of {cols} columns x {rows} rows on top. Every cell has its number \
          in its top-left corner (1 to {n}, row by row, starting top-left).\n\
@@ -894,7 +1381,7 @@ fn locate(
     hid: u64,
     attempt: u32,
 ) -> Result<Option<Hit>, String> {
-    let els = detect::screen_elements(&shot.img, shot.origin, cfg.screen_ocr);
+    let els = shot_elements(&shot, cfg.screen_ocr);
     let deadline = Instant::now() + Duration::from_secs(cfg.find_timeout_s.max(1) as u64);
     locate_with(cfg, shot, &els, true, instruction, feedback, hid, attempt, deadline)
 }
@@ -913,6 +1400,9 @@ fn locate_with(
     // Uiterlijk tijdstip waarop het zoeken moet stoppen; de aanroeper geeft het dan op.
     deadline: Instant,
 ) -> Result<Option<Hit>, String> {
+    if stopped() {
+        return Err(STOPPED.into());
+    }
     if try_marks {
         if Instant::now() >= deadline {
             return Ok(None);
@@ -920,6 +1410,9 @@ fn locate_with(
         if let Some(hit) = screen_pick(cfg, shot, els, instruction, feedback, hid, attempt)? {
             return Ok(Some(hit));
         }
+    }
+    if stopped() {
+        return Err(STOPPED.into());
     }
     if Instant::now() >= deadline {
         return Ok(None);
@@ -931,6 +1424,9 @@ fn locate_with(
     history::add_image(hid, &format!("Attempt {attempt}: grid 1"), &ov);
     let target = if element.is_empty() { instruction.to_string() } else { format!("{instruction} ({element})") };
     if cfg.screen_ocr {
+        if stopped() {
+            return Err(STOPPED.into());
+        }
         if Instant::now() >= deadline {
             return Ok(None);
         }
@@ -941,6 +1437,9 @@ fn locate_with(
     let mut best = cell;
     // Verder inzoomen rond de gekozen cel
     for (stage, (cols, rows)) in [(2, (8u32, 6u32)), (3, (6, 5))] {
+        if stopped() {
+            return Err(STOPPED.into());
+        }
         if Instant::now() >= deadline {
             return Ok(None);
         }
@@ -952,6 +1451,9 @@ fn locate_with(
             }
             None => break,
         }
+    }
+    if stopped() {
+        return Err(STOPPED.into());
     }
     let center = ((best.0 + best.2 / 2.0) as i32, (best.1 + best.3 / 2.0) as i32);
     Ok(Some(Hit { at: center, desc: element, sure: true }))
@@ -987,6 +1489,269 @@ mod tests {
         assert_eq!(spoken("button \"Play\""), "Play");
         assert_eq!(spoken("icon (gear next to Play)"), "gear next to Play");
         assert_eq!(spoken("text \"Friends & Chat\""), "Friends & Chat");
+    }
+
+    fn memory_entry(task: &str) -> TaskMemory {
+        TaskMemory { task: task.into(), outcome: "historical claim; verify".into(), past: vec![], answers: vec![] }
+    }
+
+    #[test]
+    fn task_memory_evicts_oldest_and_bounds_answer_log() {
+        let mut memory = Vec::new();
+        for i in 0..(MAX_TASK_MEMORIES + 2) {
+            push_memory(&mut memory, memory_entry(&format!("task {i}")));
+        }
+        assert_eq!(memory.len(), MAX_TASK_MEMORIES);
+        assert_eq!(memory[0].task, "task 2");
+        let context = memory_context(&memory);
+        assert!(!context.contains("task 0"));
+        assert!(context.contains("task 4"));
+
+        let lines: Vec<String> = (0..10).map(|i| format!("answer {i}")).collect();
+        let kept = bounded_lines(&lines, 100, 24);
+        assert_eq!(kept[0], "[older entries omitted; see the condensed action log]");
+        assert!(kept.iter().any(|line| line == "answer 9"));
+        assert!(!kept.iter().any(|line| line == "answer 0"));
+    }
+
+    #[test]
+    fn cross_task_answers_omit_typed_content_and_user_answers() {
+        let raw = r#"Step 1: {"thought":"typing","observation":"document is open","progress":"done","action":"type","text_to_type":"secret phone number","question":"what is your phone?"}"#;
+        let saved = memory_answer(raw);
+        assert!(saved.contains("document is open"));
+        assert!(saved.contains("\"action\":\"type\""));
+        assert!(!saved.contains("secret phone number"));
+        assert!(!saved.contains("what is your phone?"));
+        assert!(saved.contains("omitted from cross-task memory"));
+        let alternate = memory_answer(r#"{"action":"type","text":"alternate secret"}"#);
+        assert!(!alternate.contains("alternate secret"));
+        assert_eq!(memory_answer("unparseable secret"), "[unparseable answer omitted]");
+
+        let log = RunLog {
+            past: vec![
+                "1. click on \"New document\"".into(),
+                "2. type \"secret phone number\"".into(),
+                "3. asked \"private question\" → the user answered: \"private answer\"".into(),
+                "4. wanted to send; the user did NOT approve it and said: \"private correction\"".into(),
+            ],
+            answers: vec![],
+        };
+        let past = memory_past(&log).join("\n");
+        assert!(past.contains("New document"));
+        for secret in ["secret phone number", "private question", "private answer", "private correction"] {
+            assert!(!past.contains(secret), "cross-task action log leaked {secret:?}");
+        }
+    }
+
+    #[test]
+    fn decision_request_labels_memory_answers_and_every_image() {
+        let shot = Shot {
+            img: RgbaImage::from_pixel(100, 80, xcap::image::Rgba([255, 255, 255, 255])),
+            origin: (-1920, 5),
+            monitors: vec![(-1920, 5, 100, 80)],
+            warnings: vec![],
+        };
+        let els: Vec<UiElement> = (0..3)
+            .map(|i| UiElement {
+                name: format!("server {i}"),
+                kind: "button",
+                rect: (-1920 + i * 10, 5, 8, 8),
+                source: Source::Windows,
+            })
+            .collect();
+        let log = RunLog {
+            past: vec!["1. hovered over the first server".into()],
+            answers: vec![r#"Step 1: {"action":"move","observation":"previous raw answer"}"#.into()],
+        };
+        let memory = vec![TaskMemory {
+            task: "make a new document".into(),
+            outcome: "The model reported success; verify the current screen.".into(),
+            past: vec!["1. clicked New document".into()],
+            answers: vec![r#"{"action":"click","target":"New document"}"#.into()],
+        }];
+        let previous = vec![9, 8, 7];
+        let ctx = DecisionContext {
+            task: "write a poem in that document",
+            memory: &memory,
+            log: &log,
+            previous_jpeg: Some(&previous),
+            previous_action_executed: true,
+            cursor: Some((-1900, 105)),
+            step: 2,
+            may_ask: true,
+            lang: Lang::En,
+        };
+        let request = build_decision_request(&Config::default(), &shot, &els, &ctx);
+        assert!(request.with_marks);
+        assert_eq!(request.parts.len(), 7, "prompt + before label/image + current label/image + boxes label/image");
+        match &request.parts[2] {
+            api::VisionPart::Image(bytes) => assert_eq!(bytes, &previous),
+            _ => panic!("part 2 must be the BEFORE image"),
+        }
+        let texts: Vec<&str> = request
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                api::VisionPart::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let labels: Vec<&str> = texts.iter().copied().filter(|text| text.starts_with("IMAGE LABEL:")).collect();
+        assert_eq!(labels.len(), 3);
+        assert!(labels[0].contains("BEFORE_PREVIOUS_ACTION"));
+        assert!(labels[1].contains("CURRENT_PLAIN"));
+        assert!(labels[2].contains("CURRENT_BOXES"));
+        let prompt = texts[0];
+        for expected in [
+            "make a new document",
+            "write a poem in that document",
+            "previous raw answer",
+            "ordered checklist",
+            "BEFORE EVERY NEW ACTION",
+            "Earlier approvals never approve",
+            "\"action\": \"move\"",
+            "\"observation\"",
+            "\"progress\"",
+        ] {
+            assert!(prompt.contains(expected), "prompt is missing {expected:?}");
+        }
+
+        let no_action_ctx = DecisionContext {
+            task: ctx.task,
+            memory: ctx.memory,
+            log: ctx.log,
+            previous_jpeg: ctx.previous_jpeg,
+            previous_action_executed: false,
+            cursor: ctx.cursor,
+            step: ctx.step,
+            may_ask: ctx.may_ask,
+            lang: ctx.lang,
+        };
+        let no_action = build_decision_request(&Config::default(), &shot, &els, &no_action_ctx);
+        let no_action_text: String = no_action
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                api::VisionPart::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(no_action_text.contains("PREVIOUS_NO_ACTION_SCREENSHOT"));
+        assert!(no_action_text.contains("executed NO screen action"));
+        assert!(!no_action_text.contains("IMAGE LABEL: BEFORE_PREVIOUS_ACTION"));
+    }
+
+    #[test]
+    fn cursor_marker_preserves_negative_monitor_coordinates_and_scale() {
+        assert_eq!(cursor_local((-1920, 5), (-1900, 105), 2.0, (100, 100)), Some((10, 50)));
+        assert_eq!(cursor_local((0, 0), (100, 50), 1.0, (200, 200)), Some((100, 50)));
+        assert_eq!(cursor_local((0, 0), (500, 50), 1.0, (200, 200)), None, "outside the captured desktop");
+    }
+
+    #[test]
+    fn composites_every_monitor_at_its_real_position() {
+        let red = xcap::image::Rgba([255, 0, 0, 255]);
+        let blue = xcap::image::Rgba([0, 0, 255, 255]);
+        let shot = compose_screens(vec![
+            (0, 0, RgbaImage::from_pixel(2, 2, red)),
+            (4, -1, RgbaImage::from_pixel(1, 2, blue)),
+        ])
+        .unwrap();
+        assert_eq!(shot.origin, (0, -1));
+        assert_eq!((shot.img.width(), shot.img.height()), (5, 3));
+        assert_eq!(shot.monitors, vec![(0, 0, 2, 2), (4, -1, 1, 2)]);
+        assert_eq!(shot.img.get_pixel(0, 1).0, red.0);
+        assert_eq!(shot.img.get_pixel(4, 0).0, blue.0);
+        assert_eq!(shot.img.get_pixel(2, 0).0, [0, 0, 0, 255], "gaps stay black");
+        assert_eq!((shot.origin.0 + 4, shot.origin.1), (4, -1), "local click -> global click");
+        assert!(compose_screens(vec![]).is_err());
+    }
+
+    /// Handmatige controle op de echte monitoren; klikt niets en bewaart één beeld in de temp-map.
+    #[test]
+    #[ignore]
+    fn capture_all_monitors_on_real_screen() {
+        win::set_dpi_aware();
+        let shot = capture_all().unwrap();
+        for (i, r) in shot.monitors.iter().enumerate() {
+            println!("monitor {}: {:?}", i + 1, r);
+        }
+        for warning in &shot.warnings {
+            println!("warning: {warning}");
+        }
+        let els = shot_elements(&shot, true);
+        let path = std::env::temp_dir().join("speechcontrol-all-monitors.png");
+        shot.img.save(&path).unwrap();
+        println!(
+            "virtual origin {:?}, image {}x{}, {} elements; saved {}",
+            shot.origin,
+            shot.img.width(),
+            shot.img.height(),
+            els.len(),
+            path.display()
+        );
+    }
+
+    static STOP_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn queued_job_observes_an_existing_stop() {
+        let _lock = STOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        accept_direct_action();
+        request_stop();
+        run_queued(|| {
+            assert!(stopped(), "a queued job must keep its accepted epoch");
+            assert!(Busy::new().is_err(), "a stopped queued job must not start AI work");
+        });
+        assert!(!in_queued_task(), "the queued marker must be restored");
+    }
+
+    #[test]
+    fn direct_action_can_start_after_a_stop_without_reviving_the_old_one() {
+        let _lock = STOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let old = accept_direct_action();
+        request_stop();
+        let new = accept_direct_action();
+        assert!(epoch_is_stopped(old), "the older action must remain stopped");
+        assert!(!epoch_is_stopped(new), "a new direct action gets a fresh epoch");
+        let _busy = Busy::new().unwrap();
+        assert!(!stopped());
+    }
+
+    #[test]
+    fn wait_stops_promptly() {
+        let _lock = STOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        accept_direct_action();
+        let started = Instant::now();
+        let stopper = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            request_stop();
+        });
+        let result = wait_while_running(2000);
+        stopper.join().unwrap();
+        assert_eq!(result, Err(STOPPED.into()));
+        assert!(started.elapsed() < Duration::from_secs(1), "stop took {} ms", started.elapsed().as_millis());
+    }
+
+    #[test]
+    fn waiting_direct_action_keeps_its_old_epoch() {
+        let _lock = STOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = accept_direct_action();
+        let mouse = MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let direct = std::thread::spawn(move || {
+            let result = run_with_epoch(epoch, || Busy::new().map(|_| ()));
+            let _ = tx.send(result);
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        // request_stop neemt geen MOUSE- of andere actielock, dus dit kan niet deadlocken.
+        request_stop();
+        drop(mouse);
+        let result = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        direct.join().unwrap();
+        assert_eq!(result, Err(STOPPED.into()));
+        assert!(epoch_is_stopped(epoch), "waiting must not refresh the accepted epoch");
     }
 
     /// Multi-step agent on the TargetTest window; test_guard blocks anything outside it.
@@ -1067,7 +1832,7 @@ mod tests {
     fn bench_capture() {
         win::set_dpi_aware();
         let shot = capture_at(10, 10).unwrap();
-        let els = detect::screen_elements(&shot.img, shot.origin, true);
+        let els = shot_elements(&shot, true);
         let d = bench_dir();
         shot.img.save(d.join("bench_shot.png")).unwrap();
         let mut marked = shot.img.clone();
@@ -1095,7 +1860,9 @@ mod tests {
         let tsv = std::fs::read_to_string(d.join("bench_els.tsv")).unwrap();
         let mut lines = tsv.lines();
         let o: Vec<i32> = lines.next().unwrap().split('\t').map(|x| x.parse().unwrap()).collect();
-        let shot = Shot { img, origin: (o[0], o[1]) };
+        let origin = (o[0], o[1]);
+        let monitors = vec![(origin.0, origin.1, img.width() as i32, img.height() as i32)];
+        let shot = Shot { img, origin, monitors, warnings: Vec::new() };
         let els: Vec<UiElement> = lines
             .map(|l| {
                 let f: Vec<&str> = l.split('\t').collect();
@@ -1127,6 +1894,11 @@ mod tests {
             ("commit de wijzigingen met als bericht 'nieuwe granaat'", vec![], &["click"]),
             ("open the search panel in VS Code", vec![], &["click", "key"]),
             ("open de instellingen van VS Code", vec![], &["click", "key"]),
+            (
+                "hover over every Discord server from top to bottom, read each tooltip and click only the server whose tooltip says 'el pistola'",
+                vec![],
+                &["move", "hover"],
+            ),
             ("klik op de knop Zet een op", vec![], &["ask"]),
             ("stuur een bericht", vec![], &["ask"]),
             ("stuur Pieter een mailtje", vec![], &["ask", "click"]),
@@ -1147,7 +1919,20 @@ mod tests {
                     let (cfg, shot, els) = (&cfg, &shot, &els);
                     s.spawn(move || {
                         let t = std::time::Instant::now();
-                        let r = decide(cfg, shot, els, task, past, past.len() as u32 + 1, true, Lang::Nl);
+                        let log = RunLog { past: past.clone(), answers: Vec::new() };
+                        let memory = Vec::new();
+                        let ctx = DecisionContext {
+                            task,
+                            memory: &memory,
+                            log: &log,
+                            previous_jpeg: None,
+                            previous_action_executed: false,
+                            cursor: None,
+                            step: past.len() as u32 + 1,
+                            may_ask: true,
+                            lang: Lang::Nl,
+                        };
+                        let r = decide(cfg, shot, els, &ctx);
                         let (ok, what) = match r {
                             Ok(d) => {
                                 let a = text(&d.v, "action");
@@ -1337,7 +2122,7 @@ mod tests {
             t.elapsed().as_millis()
         };
         let t = Instant::now();
-        let els = detect::screen_elements(&shot.img, shot.origin, true);
+        let els = shot_elements(&shot, true);
         println!("detect: {} elements in {} ms", els.len(), t.elapsed().as_millis());
         call(0); // warm up connection
         println!("sequential x3:");
@@ -1363,7 +2148,7 @@ mod tests {
         let t = Instant::now();
         std::thread::scope(|s| {
             let a = s.spawn(|| call(1));
-            let b = s.spawn(|| detect::screen_elements(&shot.img, shot.origin, true).len());
+            let b = s.spawn(|| shot_elements(&shot, true).len());
             a.join().unwrap();
             b.join().unwrap();
         });
