@@ -4,8 +4,16 @@
 
 A small Windows program (~7 MB, Rust) for dictation (speech → text, typed into any program, like Win+H), reading text aloud (text → speech), and voice commands/macros.
 
-## Getting started
-Double-click `SpeechControl.exe`. Under **Settings**, enter your Mistral API key and click *Test connection*.
+## Download and getting started
+1. Download **SpeechControl.exe** from the [latest GitHub release](https://github.com/Vharixce/SpeechControl/releases/tag/latest), or use the [direct Windows download](https://github.com/Vharixce/SpeechControl/releases/download/latest/SpeechControl.exe).
+2. Double-click `SpeechControl.exe`. Under **Settings**, enter your Mistral API key and click *Test connection*.
+
+## Updates
+While SpeechControl is running, it checks the rolling `latest` GitHub release at startup and every six hours. **Settings → Updates** also has a **Check for updates** button. Automatic downloading is enabled by default; you can turn either automatic option off there.
+
+When a newer build is found, the app shows a notification and, with automatic downloading enabled, downloads the official `SpeechControl.exe` asset. The download is checked against the release size, a Windows PE header and the SHA-256 in `latest.json`. Click **Install and restart** when you are ready: the downloaded helper waits for SpeechControl to close, replaces the old executable and starts the new version. Your settings and API keys remain in `%APPDATA%\SpeechControl\config.json`.
+
+The GitHub Actions workflow in `.github/workflows/release.yml` builds and publishes the executable on every push to `master` (and on manual workflow dispatch). The README and the executable are therefore published from the same commit. If no release exists yet, run **Actions → Publish latest Windows executable → Run workflow** once; later pushes update the same rolling release automatically. The `latest` tag is a download channel; the exact source commit is recorded in the release notes and `latest.json`.
 
 ## Dictation
 - Point the mouse at a text field in any program, press **Ctrl+Alt+H** and speak. Press again to stop. Say "type …" and the text is typed into the field under the mouse; other sentences are commands (see below). You can change this under *Dictation → Where text goes* to "where the text cursor already is".
@@ -83,5 +91,7 @@ The *History* tab shows every screenshot taken by AI clicks, the agent and image
 
 ## Building
 `cargo build --release` → `target/release/speechcontrol.exe`
+
+Run `cargo test` for the test suite. The build embeds the current Git commit for update comparison; CI sets `SPEECHCONTROL_BUILD_COMMIT` to the exact commit being published.
 
 The icon and logo are drawn by `python assets/make_icon.py` (needs Pillow); change the colours or shapes there.

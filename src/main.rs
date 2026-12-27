@@ -19,6 +19,7 @@ mod realtime;
 mod speech;
 mod talk;
 mod uia;
+mod update;
 mod ui;
 mod vision;
 mod wake;
@@ -27,6 +28,10 @@ mod win;
 use std::sync::Arc;
 
 fn main() -> eframe::Result {
+    update::cleanup_from_args();
+    if let Some(code) = update::apply_from_args() {
+        std::process::exit(code);
+    }
     win::set_dpi_aware();
     win::start_focus_tracker();
     overlay::start();

@@ -1,0 +1,72 @@
+name: Publish latest Windows executable
+
+"on":
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: speechcontrol-latest-release
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: windows-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release executable
+        run: cargo build --release --locked
+        env:
+          SPEECHCONTROL_BUILD_COMMIT: ${{ github.sha }}
+
+      - name: Prepare release files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Copy-Item "target/release/speechcontrol.exe" "SpeechControl.exe" -Force
+          $version = (Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $hash = (Get-FileHash -Algorithm SHA256 "SpeechControl.exe").Hash.ToLowerInvariant()
+          $metadata = [ordered]@{
+            version = $version
+            commit = "${{ github.sha }}"
+            sha256 = $hash
+            asset = "SpeechControl.exe"
+            built_at = (Get-Date).ToUniversalTime().ToString("o")
+          }
+          $json = $metadata | ConvertTo-Json -Compress
+          [System.IO.File]::WriteAllText("latest.json", $json, [System.Text.UTF8Encoding]::new($false))
+
+      - name: Create or update rolling latest release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "latest"
+          $notes = "Automated build from commit ${{ github.sha }}.`n`nThe repository README and this executable come from the same commit. The app verifies the SHA-256 in latest.json before installing. The latest tag is a download channel; latest.json identifies the exact build."
+          $releaseExists = $true
+          try {
+            $null = gh release view $tag 2>$null
+            if ($LASTEXITCODE -ne 0) { $releaseExists = $false }
+          } catch {
+            $releaseExists = $false
+          }
+          if ($releaseExists) {
+            gh release upload $tag "SpeechControl.exe" "latest.json" --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag --notes $notes --target "${{ github.sha }}"
+          } else {
+            gh release create $tag "SpeechControl.exe" "latest.json" --title "Latest SpeechControl" --notes $notes --target "${{ github.sha }}"
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

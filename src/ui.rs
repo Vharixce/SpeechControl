@@ -6,7 +6,7 @@ use crate::config::{
 };
 use crate::engine::{Cmd, Shared, State};
 use crate::uia::Source;
-use crate::{agent, audio, history, input, overlay, vision, win};
+use crate::{agent, audio, history, input, overlay, update, vision, win};
 use crossbeam_channel::Sender;
 use eframe::egui::{self, Color32, RichText, vec2};
 use global_hotkey::hotkey::HotKey;
@@ -62,6 +62,10 @@ pub struct App {
     hist_zoom: Option<(u64, usize)>,
     logo: egui::TextureHandle,
     autostart_applied: bool,
+    update_result: Slot<update::UpdateResult>,
+    update_busy: Arc<AtomicBool>,
+    update_stage: Arc<Mutex<String>>,
+    last_update_check: Option<Instant>,
 }
 
 /// Het logo naast de grote knop; al verkleind, zodat het scherp blijft.
@@ -122,6 +126,10 @@ impl App {
             hist_zoom: None,
             logo: load_logo(&cc.egui_ctx),
             autostart_applied: false,
+            update_result: Arc::new(Mutex::new(None)),
+            update_busy: Arc::new(AtomicBool::new(false)),
+            update_stage: Arc::new(Mutex::new(String::new())),
+            last_update_check: None,
         };
         win::set_window_icon();
         app.apply_hotkeys();
@@ -137,6 +145,9 @@ impl App {
         }
         if app.cfg.mistral_key.is_empty() {
             app.tab = Tab::Settings;
+        }
+        if app.cfg.auto_update_check {
+            app.start_update_check();
         }
         app
     }
@@ -211,6 +222,208 @@ impl App {
         }
     }
 
+    fn start_update_check(&mut self) {
+        if self.update_busy.load(Ordering::Relaxed) {
+            return;
+        }
+        self.update_busy.store(true, Ordering::Relaxed);
+        self.last_update_check = Some(Instant::now());
+        *self.update_result.lock().unwrap() = None;
+        *self.update_stage.lock().unwrap() = "Checking GitHub for updates...".into();
+        let result = self.update_result.clone();
+        let busy = self.update_busy.clone();
+        let stage = self.update_stage.clone();
+        let shared = self.shared.clone();
+        let download = self.cfg.auto_update_download;
+        std::thread::spawn(move || {
+            let outcome = update::check_for_update().and_then(|check| {
+                if check.available && download {
+                    *stage.lock().unwrap() = format!("Downloading SpeechControl {}...", check.release.version);
+                    update::download_update(&check.release).map(update::UpdateResult::Downloaded)
+                } else {
+                    Ok(update::UpdateResult::Checked(check))
+                }
+            });
+            match &outcome {
+                Ok(update::UpdateResult::Checked(check)) if check.available => {
+                    shared.log(format!("Update available: SpeechControl {}", check.release.version));
+                }
+                Ok(update::UpdateResult::Downloaded(downloaded)) => {
+                    shared.log(format!("Update downloaded and verified: SpeechControl {}", downloaded.release.version));
+                }
+                Err(error) => shared.log(format!("Update failed: {error}")),
+                _ => {}
+            }
+            *result.lock().unwrap() = Some(outcome);
+            busy.store(false, Ordering::Relaxed);
+            *stage.lock().unwrap() = String::new();
+            shared.repaint();
+        });
+    }
+
+    fn start_update_download(&mut self, release: update::ReleaseInfo) {
+        if self.update_busy.load(Ordering::Relaxed) {
+            return;
+        }
+        self.update_busy.store(true, Ordering::Relaxed);
+        *self.update_result.lock().unwrap() = None;
+        *self.update_stage.lock().unwrap() = format!("Downloading SpeechControl {}...", release.version);
+        let result = self.update_result.clone();
+        let busy = self.update_busy.clone();
+        let stage = self.update_stage.clone();
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            let outcome = update::download_update(&release).map(update::UpdateResult::Downloaded);
+            match &outcome {
+                Ok(update::UpdateResult::Checked(check)) if check.available => {
+                    shared.log(format!("Update available: SpeechControl {}", check.release.version));
+                }
+                Ok(update::UpdateResult::Downloaded(downloaded)) => {
+                    shared.log(format!("Update downloaded and verified: SpeechControl {}", downloaded.release.version));
+                }
+                Err(error) => shared.log(format!("Update failed: {error}")),
+                _ => {}
+            }
+            *result.lock().unwrap() = Some(outcome);
+            busy.store(false, Ordering::Relaxed);
+            *stage.lock().unwrap() = String::new();
+            shared.repaint();
+        });
+    }
+
+    fn install_update(&mut self, downloaded: &update::DownloadedUpdate) {
+        *self.shared.cfg.write().unwrap() = self.cfg.clone();
+        if let Err(e) = self.cfg.save() {
+            *self.update_result.lock().unwrap() = Some(Err(format!("Saving settings before the update failed: {e}")));
+            return;
+        }
+        if let Err(e) = update::launch_installer(downloaded) {
+            *self.update_result.lock().unwrap() = Some(Err(e));
+            self.shared.repaint();
+            return;
+        }
+        self.shared.log("Installing the update and restarting...".into());
+        std::process::exit(0);
+    }
+
+    fn maybe_update_check(&mut self) {
+        if !self.cfg.auto_update_check || self.update_busy.load(Ordering::Relaxed) {
+            return;
+        }
+        let pending_install = matches!(
+            self.update_result.lock().unwrap().as_ref(),
+            Some(Ok(update::UpdateResult::Downloaded(_)))
+        );
+        if pending_install {
+            return;
+        }
+        if self
+            .last_update_check
+            .is_some_and(|time| time.elapsed() < std::time::Duration::from_secs(6 * 60 * 60))
+        {
+            return;
+        }
+        self.start_update_check();
+    }
+
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        let result = self.update_result.lock().unwrap().clone();
+        let message = match result {
+            Some(Ok(update::UpdateResult::Checked(check))) if check.available => Some(format!(
+                "Update available: SpeechControl {} (build {})",
+                check.release.version,
+                update::short_commit(&check.release.commit)
+            )),
+            Some(Ok(update::UpdateResult::Downloaded(downloaded))) => Some(format!(
+                "Update downloaded and verified: SpeechControl {}. Open Settings -> Updates to install it.",
+                downloaded.release.version
+            )),
+            _ => None,
+        };
+        if let Some(message) = message {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(Color32::from_rgb(230, 160, 40), message);
+                if ui.small_button("Open update settings").clicked() {
+                    self.tab = Tab::Settings;
+                }
+            });
+        }
+    }
+
+    fn update_section(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(8.0);
+        ui.separator();
+        ui.heading("Updates");
+        ui.label(format!(
+            "Installed: SpeechControl {} (build {})",
+            update::VERSION,
+            update::short_commit(update::BUILD_COMMIT)
+        ));
+        ui.checkbox(
+            &mut self.cfg.auto_update_check,
+            "Check for updates automatically (at startup and every 6 hours)",
+        );
+        ui.checkbox(
+            &mut self.cfg.auto_update_download,
+            "Download updates automatically (installation still asks for confirmation)",
+        );
+        let busy = self.update_busy.load(Ordering::Relaxed);
+        let stage = self.update_stage.lock().unwrap().clone();
+        let result = self.update_result.lock().unwrap().clone();
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!busy, egui::Button::new("Check for updates")).clicked() {
+                self.start_update_check();
+            }
+            if ui.button("Open GitHub release").clicked() {
+                let _ = std::process::Command::new("explorer").arg(update::RELEASE_PAGE).spawn();
+            }
+        });
+        if busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(stage);
+            });
+        }
+        match result {
+            Some(Ok(update::UpdateResult::Checked(check))) => {
+                if check.available {
+                    ui.colored_label(
+                        Color32::from_rgb(230, 160, 40),
+                        format!(
+                            "Update available: {} (build {})",
+                            check.release.version,
+                            update::short_commit(&check.release.commit)
+                        ),
+                    );
+                    if !busy && ui.button("Download update").clicked() {
+                        self.start_update_download(check.release.clone());
+                    }
+                } else {
+                    ui.label("You are using the latest build from GitHub.");
+                }
+            }
+            Some(Ok(update::UpdateResult::Downloaded(downloaded))) => {
+                ui.colored_label(
+                    Color32::LIGHT_GREEN,
+                    format!("SpeechControl {} is downloaded and verified.", downloaded.release.version),
+                );
+                if ui.button("Install and restart").clicked() {
+                    self.install_update(&downloaded);
+                }
+                ui.label(
+                    RichText::new("SpeechControl will close, replace its executable and start again. Settings stay in %APPDATA%.")
+                        .weak(),
+                );
+            }
+            Some(Err(e)) => {
+                ui.colored_label(Color32::LIGHT_RED, e);
+            }
+            None => {}
+        }
+        ui.label(RichText::new("Updates come only from the official Vharixce/SpeechControl GitHub release.").weak());
+        ui.add_space(8.0);
+    }
+
     // ------------------------------------------------------------------ top bar
     fn top(&mut self, ui: &mut egui::Ui) {
         let recording = self.shared.recording.load(Ordering::Relaxed);
@@ -254,6 +467,7 @@ impl App {
             }
         });
         self.ai_status(ui);
+        self.update_banner(ui);
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Dictate, "Dictation");
@@ -688,6 +902,7 @@ impl App {
 
     // ------------------------------------------------------------------ settings
     fn tab_settings(&mut self, ui: &mut egui::Ui) {
+        self.update_section(ui);
         let c = &mut self.cfg;
         ui.heading("Speech recognition");
         ui.horizontal(|ui| {
@@ -1286,6 +1501,7 @@ fn load_texture(ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.maybe_update_check();
         egui::Panel::top("top").show(ui, |ui| self.top(ui));
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.tab {
@@ -1298,6 +1514,9 @@ impl eframe::App for App {
                 Tab::Log => self.tab_log(ui),
             });
         });
+        if self.update_busy.load(Ordering::Relaxed) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
         if self.shared.recording.load(Ordering::Relaxed) || self.shared.pending.load(Ordering::Relaxed) > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         } else if self.shared.status().state != State::Ready || self.shared.speaking() {

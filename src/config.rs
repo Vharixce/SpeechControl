@@ -157,6 +157,10 @@ pub struct Config {
     pub wake_phrase: String,
     /// SpeechControl automatisch starten als Windows start (zodat de wake-zin altijd werkt).
     pub start_with_windows: bool,
+    /// Controleer bij het opstarten en daarna periodiek de nieuwste GitHub-release.
+    pub auto_update_check: bool,
+    /// Download een nieuwe release automatisch; installeren vraagt nog steeds om een klik.
+    pub auto_update_download: bool,
 
     // --- Audio ---
     pub input_device: String,
@@ -273,6 +277,8 @@ impl Default for Config {
             always_listening: false,
             wake_phrase: "start speechcontrol".into(),
             start_with_windows: false,
+            auto_update_check: true,
+            auto_update_download: true,
             input_device: String::new(),
             auto_stop_silence_s: 15.0,
             pause_ms: 1500,
