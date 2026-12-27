@@ -398,7 +398,7 @@ mod tests {
             match name {
                 "busy" => sh.set_job(Some("Open Discord")),
                 "question" => {
-                    sh.set_question(Question { id: 0, text: "Do you mean Play?".into(), yes_no: true, owner: QuestionOwner::Agent });
+                    sh.set_question(Question { id: 0, text: "Do you mean Play?".into(), yes_no: true, owner: QuestionOwner::Agent, asked_at: Instant::now() });
                 }
                 _ => {}
             }

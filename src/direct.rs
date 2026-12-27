@@ -28,7 +28,9 @@ const PRESS: &[&str] = &[
     "premi", "aperte",
 ];
 /// "... key": het gaat zeker om een toets.
-const KEY_WORD: &[&str] = &["key", "keys", "toets", "toetsen", "taste", "touche", "tecla"];
+const KEY_WORD: &[&str] = &[
+    "key", "keys", "toets", "toetsen", "taste", "touche", "tecla", "function", "functie", "functietoets", "functionkey",
+];
 /// Woorden die in "druk nu maar even op de enter-knop" niets toevoegen.
 const NOISE: &[&str] = &[
     "the", "de", "het", "op", "on", "button", "knop", "even", "maar", "nu", "now", "please", "alsjeblieft", "just", "gewoon", "eens", "again",
@@ -49,8 +51,14 @@ fn number(w: &str) -> Option<usize> {
     const WORDS: &[(&str, usize)] = &[
         ("one", 1), ("een", 1), ("two", 2), ("twee", 2), ("three", 3), ("drie", 3), ("four", 4), ("vier", 4), ("five", 5), ("vijf", 5),
         ("six", 6), ("zes", 6), ("seven", 7), ("zeven", 7), ("eight", 8), ("acht", 8), ("nine", 9), ("negen", 9), ("ten", 10), ("tien", 10),
+        ("eleven", 11), ("elf", 11), ("twelve", 12), ("twaalf", 12), ("thirteen", 13), ("dertien", 13),
+        ("fourteen", 14), ("veertien", 14), ("fifteen", 15), ("vijftien", 15), ("sixteen", 16), ("zestien", 16),
+        ("seventeen", 17), ("zeventien", 17), ("eighteen", 18), ("achttien", 18), ("nineteen", 19), ("negentien", 19),
+        ("twenty", 20), ("twintig", 20), ("twentyone", 21), ("eenentwintig", 21), ("twentytwo", 22), ("tweeentwintig", 22),
+        ("twentythree", 23), ("drieentwintig", 23), ("twentyfour", 24), ("vierentwintig", 24),
     ];
-    w.parse().ok().or_else(|| WORDS.iter().find(|(n, _)| *n == w).map(|x| x.1))
+    let normalized = w.replace('-', "");
+    normalized.parse().ok().or_else(|| WORDS.iter().find(|(n, _)| *n == normalized.as_str()).map(|x| x.1))
 }
 
 /// Haalt "three times" / "drie keer" / "twice" uit de woorden en geeft het aantal terug.
@@ -90,6 +98,13 @@ fn key_name(w: &[&str]) -> Option<(String, usize, Needs)> {
         })
     };
     let arrow = |a: &str| ["arrow", "pijl", "pijltje", "pijltoets"].contains(&a);
+    if let [a, b, c, ..] = w {
+        if *a == "f" && (*b == "twenty" || *b == "twintig") {
+            if let Some(n) = number(c).filter(|n| (1..=4).contains(n)) {
+                return Some((format!("f{}", 20 + n), 3, Needs::Nothing));
+            }
+        }
+    }
     if let [a, b, ..] = w {
         let two = match (*a, *b) {
             ("back", "space") => Some("backspace"),
@@ -105,8 +120,10 @@ fn key_name(w: &[&str]) -> Option<(String, usize, Needs)> {
         if let Some(k) = two {
             return Some((k.into(), 2, Needs::Nothing));
         }
-        if *a == "f" && b.parse::<u32>().is_ok_and(|n| (1..=24).contains(&n)) {
-            return Some((format!("f{b}"), 2, Needs::Nothing));
+        if *a == "f" {
+            if let Some(n) = number(b).filter(|n| (1..=24).contains(n)) {
+                return Some((format!("f{n}"), 2, Needs::Nothing));
+            }
         }
     }
     let a = *w.first()?;
@@ -315,6 +332,20 @@ mod tests {
             ("press control f", "ctrl+f"),
             ("press f5", "f5"),
             ("press f 5", "f5"),
+            ("press f1", "f1"),
+            ("press f12", "f12"),
+            ("press f13", "f13"),
+            ("press f 24", "f24"),
+            ("press f five", "f5"),
+            ("press f thirteen", "f13"),
+            ("druk op f twaalf", "f12"),
+            ("press f twenty", "f20"),
+            ("press f twenty one", "f21"),
+            ("press f twenty-four", "f24"),
+            ("press ctrl f13", "ctrl+f13"),
+            ("press alt f 5", "alt+f5"),
+            ("press function key f5", "f5"),
+            ("druk op functietoets f13", "f13"),
             ("alt tab", "alt+tab"),
             ("pijltje omlaag", "down"),
             ("press the down arrow twice", "down, down"),
@@ -331,8 +362,23 @@ mod tests {
         for said in [
             "press the send button", "press enter to continue", "press home", "press left", "windows", "space", "press a", "druk op cancel",
             "press", "the key", "return", "enter the room", "press play", "press backspace 900 times",
+            "press f0", "press f25", "press f hundred", "press f twenty five",
         ] {
             assert_eq!(keys(&w(said)), None, "{said}");
+        }
+    }
+
+    #[test]
+    fn function_key_phrases_use_production_tokenizer() {
+        for (said, want) in [
+            ("press f twenty-four", "f24"),
+            ("press f twenty one", "f21"),
+            ("druk op f twintig vier", "f24"),
+            ("druk op f twintig een", "f21"),
+        ] {
+            let words: Vec<String> = crate::commands::tokenize(said).into_iter().map(|token| token.2).collect();
+            let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+            assert_eq!(keys(&refs).map(|key| key.0).as_deref(), Some(want), "{said}");
         }
     }
 

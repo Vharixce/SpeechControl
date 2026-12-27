@@ -187,7 +187,8 @@ pub fn copy_selection() -> Result<String, String> {
 }
 
 fn parse_key(name: &str) -> Result<Key, String> {
-    let n = name.trim().to_lowercase();
+    // Macro's en spraak mogen beide "f5" en "f 5" schrijven.
+    let n = name.split_whitespace().collect::<String>().to_lowercase();
     let k = match n.as_str() {
         "ctrl" | "control" => Key::Control,
         "shift" => Key::Shift,
@@ -401,6 +402,19 @@ mod tests {
 
     fn key_data(event: &INPUT) -> KEYBDINPUT {
         unsafe { event.Anonymous.ki }
+    }
+
+    #[test]
+    fn function_keys_use_the_windows_virtual_key_codes() {
+        for (name, vk) in [("f1", 0x70), ("f12", 0x7B), ("f13", 0x7C), ("f24", 0x87), ("f 5", 0x74), (" F 13 ", 0x7C)] {
+            assert!(matches!(parse_key(name), Ok(Key::Other(code)) if code == vk), "{name}");
+        }
+        assert!(matches!(parse_key("page up"), Ok(Key::PageUp)));
+        validate_combo("f1, ctrl+f13, shift+f24, f 5").unwrap();
+        assert!(matches!(parse_key("f"), Ok(Key::Other(code)) if code == 'F' as u32), "a bare f remains a letter");
+        for name in ["f0", "f25", "f twenty"] {
+            assert!(parse_key(name).is_err(), "{name}");
+        }
     }
 
     #[test]

@@ -40,13 +40,15 @@ pub fn generation() -> u64 {
     GENERATION.load(Ordering::SeqCst)
 }
 
+type WavReceiver = Receiver<Result<Vec<u8>, String>>;
+
 struct Item {
     text: String,
     kind: Kind,
     /// Alleen om gesloten te worden als het item klaar is.
     done: Option<Sender<()>>,
     /// Audio die al opgehaald wordt (Mistral).
-    wav: Option<Receiver<Result<Vec<u8>, String>>>,
+    wav: Option<WavReceiver>,
     at: Instant,
 }
 
@@ -54,7 +56,7 @@ struct Item {
 enum Now {
     Idle,
     Windows { _done: Option<Sender<()>> },
-    Api { finished: Receiver<Result<(), String>>, text: String, done: Option<Sender<()>> },
+    Api { finished: Receiver<Result<(), String>>, done: Option<Sender<()>> },
 }
 
 pub fn start(shared: Arc<Shared>) -> Sender<SpeechCmd> {
@@ -108,7 +110,7 @@ fn speech_thread(shared: Arc<Shared>, rx: Receiver<SpeechCmd>) {
                         }
                         None => shared.log("Windows speech is not available on this PC".into()),
                     },
-                    _ => {
+                    TtsProvider::Mistral => {
                         shared.api_speaking.store(true, Ordering::SeqCst);
                         let sh = shared.clone();
                         std::thread::spawn(move || speak_api(sh, cfg, text, gen_now));
@@ -118,14 +120,7 @@ fn speech_thread(shared: Arc<Shared>, rx: Receiver<SpeechCmd>) {
             Ok(SpeechCmd::Say { text, kind, done }) => {
                 let cfg = shared.cfg.read().unwrap().clone();
                 // Alvast ophalen, dan is er zo min mogelijk stilte als het aan de beurt is
-                let wav = (cfg.tts_provider != TtsProvider::Windows).then(|| {
-                    let (tx, rx) = bounded(1);
-                    let t = text.clone();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(fetch(&cfg, &t));
-                    });
-                    rx
-                });
+                let wav = (cfg.tts_provider == TtsProvider::Mistral).then(|| spawn_fetch(cfg.clone(), text.clone()));
                 enqueue(&mut queue, Item { text, kind, done, wav, at: Instant::now() });
             }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
@@ -142,7 +137,7 @@ fn speech_thread(shared: Arc<Shared>, rx: Receiver<SpeechCmd>) {
         }
 
         // Is het huidige item klaar?
-        let mut retry = None;
+        let mut failed = None;
         match &mut now {
             Now::Idle => {}
             Now::Windows { .. } => {
@@ -150,25 +145,18 @@ fn speech_thread(shared: Arc<Shared>, rx: Receiver<SpeechCmd>) {
                     now = Now::Idle;
                 }
             }
-            Now::Api { finished, text, done } => match finished.try_recv() {
+            Now::Api { finished, done } => match finished.try_recv() {
                 Ok(Ok(())) => now = Now::Idle,
                 Ok(Err(e)) => {
-                    retry = Some((e, std::mem::take(text), done.take()));
+                    failed = Some((e, done.take()));
                     now = Now::Idle;
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => {}
                 Err(_) => now = Now::Idle,
             },
         }
-        if let Some((e, text, done)) = retry {
-            // De online stem deed het niet: zeg het dan met de Windows-stem
-            shared.log(format!("Voice failed ({e}), using the Windows voice"));
-            let cfg = shared.cfg.read().unwrap().clone();
-            if let Some(t) = tts.as_mut() {
-                if speak_windows(t, &cfg, &text).is_ok() {
-                    now = Now::Windows { _done: done };
-                }
-            }
+        if let Some((e, done)) = failed {
+            mistral_failed(&shared, e, done);
         }
 
         // Volgende item starten
@@ -184,7 +172,12 @@ fn speech_thread(shared: Arc<Shared>, rx: Receiver<SpeechCmd>) {
             continue;
         }
         let Some(item) = queue.pop_front() else { continue };
-        match item.wav {
+        let Item { text, done, wav, .. } = item;
+        let cfg = shared.cfg.read().unwrap().clone();
+        // Kies opnieuw bij afspelen: een wachtrij die onder een andere provider is
+        // opgebouwd mag nooit de inmiddels gekozen stem omzeilen.
+        let wav = select_wav(cfg.tts_provider, wav, || spawn_fetch(cfg.clone(), text.clone()));
+        match wav {
             Some(wav) => {
                 let (tx, finished) = bounded(1);
                 let (sh, generation) = (shared.clone(), GENERATION.load(Ordering::SeqCst));
@@ -199,19 +192,25 @@ fn speech_thread(shared: Arc<Shared>, rx: Receiver<SpeechCmd>) {
                     };
                     let _ = tx.send(r);
                 });
-                now = Now::Api { finished, text: item.text, done: item.done };
+                now = Now::Api { finished, done };
             }
             None => {
-                let cfg = shared.cfg.read().unwrap().clone();
                 if let Some(t) = tts.as_mut() {
-                    match speak_windows(t, &cfg, &item.text) {
-                        Ok(()) => now = Now::Windows { _done: item.done },
+                    match speak_windows(t, &cfg, &text) {
+                        Ok(()) => now = Now::Windows { _done: done },
                         Err(e) => shared.log(format!("Voice failed: {e}")),
                     }
                 }
             }
         }
     }
+}
+
+/// Een Mistral-fout mag nooit stilletjes een Windows-stem starten. Door `done` te laten
+/// vallen wordt een wachtende agent- of chatvraag juist wél verder geholpen.
+fn mistral_failed(shared: &Shared, error: String, done: Option<Sender<()>>) {
+    shared.log(format!("Mistral voice failed: {error}"));
+    drop(done);
 }
 
 /// Stop alles wat nu klinkt; geeft de nieuwe generatie terug.
@@ -242,6 +241,21 @@ fn play(shared: &Shared, wav: &[u8], generation: u64) {
     win::play_wav_sync(wav);
     if GENERATION.load(Ordering::SeqCst) == generation {
         shared.set_voice(false);
+    }
+}
+
+fn spawn_fetch(cfg: Config, text: String) -> WavReceiver {
+    let (tx, rx) = bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(fetch(&cfg, &text));
+    });
+    rx
+}
+
+fn select_wav(provider: TtsProvider, prefetched: Option<WavReceiver>, fetch: impl FnOnce() -> WavReceiver) -> Option<WavReceiver> {
+    match provider {
+        TtsProvider::Windows => None,
+        TtsProvider::Mistral => Some(prefetched.unwrap_or_else(fetch)),
     }
 }
 
@@ -368,5 +382,36 @@ mod tests {
         }
         let left: Vec<_> = q.iter().map(|i| i.text.as_str()).collect();
         assert_eq!(left, ["niet gevonden", "vraag", "laatste gedachte"]);
+    }
+
+    #[test]
+    fn provider_switch_never_uses_stale_audio() {
+        let called = std::cell::Cell::new(false);
+        let (_tx, rx) = bounded(1);
+        let selected = select_wav(TtsProvider::Mistral, None, || {
+            called.set(true);
+            rx
+        });
+        assert!(selected.is_some(), "Mistral must fetch audio missing from an old Windows queue item");
+        assert!(called.get());
+
+        let (_tx, rx) = bounded(1);
+        let selected = select_wav(TtsProvider::Mistral, Some(rx), || panic!("prefetched Mistral audio must be reused"));
+        assert!(selected.is_some());
+
+        let (_tx, rx) = bounded(1);
+        let selected = select_wav(TtsProvider::Windows, Some(rx), || panic!("Windows must not fetch Mistral audio"));
+        assert!(selected.is_none(), "only the Windows provider may enter the Windows playback branch");
+    }
+
+    #[test]
+    fn mistral_failure_does_not_use_windows_and_releases_waiters() {
+        let shared = Shared::default();
+        let (done_tx, done_rx) = bounded(1);
+        mistral_failed(&shared, "test error".into(), Some(done_tx));
+        assert!(done_rx.recv().is_err(), "dropping done must release the waiting agent or chat");
+        let logs = shared.log.lock().unwrap();
+        assert!(logs.iter().any(|line| line.contains("Mistral voice failed: test error")));
+        assert!(!logs.iter().any(|line| line.contains("using the Windows voice")));
     }
 }

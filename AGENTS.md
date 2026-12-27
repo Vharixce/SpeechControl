@@ -4,9 +4,24 @@ Instructies voor coding agents die aan dit project werken (SpeechControl: Rust/e
 
 ## Stop de agent altijd
 
-- `stop task` en het exact ingestelde stopwoord (standaard `stop speech control`) moeten de
-huidige agenttaak onmiddellijk stoppen en de wachtrij legen, niet als nieuwe taak in die
-wachtrij komen. `stop speech control` stopt ook de actieve opname.
+- `stop task`, `stop chat` en het exact ingestelde stopwoord moeten de huidige agenttaak
+  onmiddellijk stoppen en de wachtrij legen, niet als nieuwe taak in die wachtrij komen.
+  `stop chat` beëindigt ook het gesprek. De ingebouwde phrases `stop speech control` en
+  `stop speechcontrol` stoppen ook de actieve opname; `stop task` en `stop chat` doen dat niet.
+- Laat elke dicteeropname tijdens agent- en chatwerk open, ook tijdens stille verwerkingsperiodes;
+  de auto-stop-stilte-timer schuift dan mee. Exacte stopzinnen worden vóór het intentmodel afgehandeld.
+  **After recording** gebruikt korte side-buffer-probes vóór de eindtranscriptie; **Live per pause**
+  transcribeert via één sequentiële worker en blijft na de eerste probe op dat pad (`probe_used`), zodat
+  latere tekst eerdere transcripties niet kan inhalen; **Live realtime** controleert zijn streamingtekst.
+  Batch- en LivePause-probes mogen extra speech-to-text-API-requests kosten. Alleen in **Live per pause**
+  krijgt zeer korte audio tijdens AI-werk een `stop_only`-markering: alleen een exacte stopzin mag daarna
+  iets doen, korte ruis wordt na transcriptie genegeerd. De snelle probe accepteert de ingebouwde
+  `STOP_AGENT`-phrases en exacte zelf ingestelde stopwoorden, niet een pause-split kale `stop`.
+- Controleer een exacte dicteerstop vóór de stale-session-afwijzing. Een late stop blijft globaal
+  geldig, maar alleen een stop uit de huidige sessie mag diens carry/cancel-state veranderen;
+  `CancelSession(old_id)` mag nooit een nieuwere opname raken.
+- Gebruik `talk::is_stop_with_config` voor getypte en gesproken antwoorden, chat en agenttaken, zodat een
+  exact zelf ingesteld stopwoord overal hetzelfde werkt als de ingebouwde stopzinnen.
 - Dit geldt ook tijdens een vraag van de agent: `Reply::Stopped` moet `stop_all` aanroepen.
   Controleer de stopvlag vóór een nieuwe klik/toets/tekst/scroll en tijdens zoeken en wachten.
   Een al lopende HTTP-request mag afronden, maar daarna mag geen nieuwe actie meer volgen.
@@ -17,6 +32,11 @@ wachtrij komen. `stop speech control` stopt ook de actieve opname.
   zijn epoch vast vóór hij op MOUSE wacht; stopverzoeken nemen geen MOUSE-lock. Controleer de
   epoch ook tussen losse dicteer- en macro-stappen. Na `stop task` krijgen nieuwe spraakstukjes
   via `Cmd::RefreshEpoch` een verse epoch, zodat gewoon dicteren doorgaat.
+- Stopprobe-markeringen bewaren `session`, `epoch`, genormaliseerde tekst, `spoken_end`, `new_epoch`
+  en `continue_session`. Dedupliceer alleen dezelfde spraaksegment-tijd; een later opnieuw gesproken
+  identieke stopphrase moet opnieuw globaal stoppen. Vervolg audio gebruikt strikt
+  `spoken_end > marker.spoken_end` en de nieuwste continuation-epoch, zodat het stopsegment zelf en
+  audio ervóór nooit herleven. Een oude dubbele transcriptie mag een nieuwere markering niet overschrijven.
 - Herken stopstukken ook in een gemengde zin. Delen vóór het stopwoord mogen in volgorde
   worden uitgevoerd, delen erna niet. Bij het ingestelde stopwoord gebruik je
   `Cmd::CancelSession(id)` zodat de opnamestaart niet alsnog wordt getranscribeerd;
@@ -25,12 +45,22 @@ wachtrij komen. `stop speech control` stopt ook de actieve opname.
   negeer hem nooit op basis van de leeftijd van de opname. `CancelSession(id)` voorkomt wel
   dat een oude opname een nieuwere opname annuleert. `RefreshEpoch` ververst de actieve
   opname na de globale stop, zodat nieuwe dicteerstukjes weer als nieuwe actie gelden.
-- Uitzondering: in **After recording** wordt spraak pas aan het einde getranscribeerd. Een
-  spraakstop is daar dus pas na het beëindigen van de opname te herkennen. Live per pauze en
-  het antwoordmicrofoon van de agent hebben deze beperking niet.
-- De bestaande microfoondemping terwijl de AI zelf praat blijft bestaan (anders hoort hij
-  zichzelf). Met een headset kan de gebruiker die demping uitzetten en toch tijdens spraak
-  een stopzin zeggen. Verwijder de demping niet zonder een echo-oplossing.
+- In **After recording** blijft gewone spraak pas aan het einde transcriberen, maar de side-buffer
+  herkent exacte stops eerder. Houd `Session.all` append-only met een monotone `all_floor` en
+  `all_gaps`: absolute `buffer_end`-waarden van gelijktijdige probes mogen nooit door `truncate` of
+  `split_off` verschuiven. Barge-in markeert een gap; `stop_session` stelt de hoorbare postfix
+  samen boven de floor en buiten de gaps. Zo blijft volg-audio behouden en kan pre-stop-audio niet
+  herleven. De bestaande 60-minutengrens geldt voor de append-only buffer.
+- `dictation_barge_in` staat standaard aan voor een headset: gewone dictatie mag tijdens AI-spraak
+  open blijven en de gebruiker mag de stem onderbreken. Met luidsprekers moet deze optie uit en
+  `mute_while_talking` aan blijven; zonder echo-oplossing herkent het programma anders zichzelf.
+  **Stop task** en Ctrl+Alt+K blijven de microfoononafhankelijke fallback.
+- Met een headset en `mute_while_talking=false` of `dictation_barge_in=true` mag de antwoordmicrofoon
+  tijdens de AI-stem meeluisteren. Bij gebruikerspraak wordt de stem met `SpeechCmd::Stop` afgebroken,
+  audio van vóór de onderbreking weggegooid en daarna pas getranscribeerd. Dit geldt voor agentvragen
+  en chatvervolgvragen; het oude wacht- en dempingspad blijft ongewijzigd wanneer barge-in uit staat.
+  De antwoordopname behoudt een harde grens van 40 seconden zodra er voldoende spraak is, zodat
+  continue ruis de luisterloop niet eindeloos openhoudt.
 - Draai bij wijzigingen hieraan minimaal `cargo test stop` en daarna de volledige `cargo test`.
 
 ## Contextuele schrijfopdrachten en alle monitoren
@@ -67,9 +97,12 @@ wachtrij komen. `stop speech control` stopt ook de actieve opname.
   pc-acties. Bij twijfel kiest de prompt een pc-actie. Zonder `chat_questions` bevat de prompt geen
   chatstap en weigert `read_plan` die ook.
 - Gemengde agent- en chatstappen blijven afzonderlijk en in volgorde. `needs_agent_sequence` stuurt
-  een agentstap met vervolgstappen naar één worker; binnen die worker rondt `talk::run_job` de
-  agentstap synchroon af voordat directe invoer of Chat volgt. Bij een stop loopt alleen het directe
-  prefix vóór de eerste agentstap nog; de agent en alle latere stappen worden geannuleerd.
+  reeksen met AI-werk en meerdere stappen, en macro's met een AI-klik, naar de taakworker; een losse
+  `Agent` of `AiClick` gebruikt het directe asynchrone `submit_at`-pad. Statusvragen en stops worden
+  door `handle_immediate_task` zowel in `submit_at` als in `run_job` afgehandeld. Binnen de worker
+  rondt `talk::run_job` de AI-stap synchroon af voordat directe invoer of Chat volgt. Bij een stop
+  loopt alleen het directe prefix vóór de eerste agentstap nog; de agent en alle latere stappen
+  worden geannuleerd.
 - De classificatie krijgt maximaal vier recente chatberichten (1500 tekens) en het vorige spraakstuk
   (500 tekens, maximaal vijf minuten oud, ook over opname-sessies heen) als uitdrukkelijk historische,
   onbetrouwbare context. Houd de history-lock nooit tijdens HTTP vast. Een naar Chat verplaatste vraag
@@ -80,7 +113,13 @@ wachtrij komen. `stop speech control` stopt ook de actieve opname.
   voorgelezen; blijft de opname actief, blijft het antwoord stil om echo-demping en audioverlies te
   voorkomen. `begin` controleert het question-slot vlak vóór `Recorder::start` opnieuw en houdt het
   daarna vast tot `recording=true`; de piep valt buiten het slot. Chat en agent-`ask` controleren na
-  het claimen nog eens, zodat vraagmicrofoon en dicteermicrofoon niet tegelijk kunnen openen.
+  het claimen nog eens. Een aparte vraagmicrofoon en een andere opname mogen niet tegelijk openen,
+  maar een al lopende gewone dicteeropname levert haar antwoord via `route_dictated_answer` en
+  `wait_for_dictation_answer`; er wordt dan geen tweede recorder gestart. `Question.asked_at` wordt
+  bij het claimen gezet. `OutJob.answer_start` is alleen bij Live per pause gevuld; die routering
+  verwerpt daar spraak die vóór de vraag begon en gebruikt `answer_question_id`, zodat een
+  vervangen vraag geen oud antwoord krijgt. Batch en Live realtime hebben geen betrouwbare
+  segmentstart en behouden hun vorige routering.
 - Log pas ná classificatie en sla "Last recognised text" plus inhoudslogging over wanneer een
   chatstap aanwezig is. Ook het label van een queued `Job::Steps` mag dan geen oorspronkelijke
   chatinhoud bevatten. Chat zelf logt alleen metadata. Test deze routering en stopgevallen met
@@ -97,6 +136,17 @@ wachtrij komen. `stop speech control` stopt ook de actieve opname.
   verwijderen alle tekstsleutels en `question`; ook gevoelige regels uit de condensed log worden gefilterd
   en onparseerbare antwoorden worden weggelaten. Oude-taakscreenshots worden niet opnieuw verstuurd.
   De knop **Forget agent tasks** ruimt dit geheugen; sluit de app betekent automatisch wissen.
+- Maak na `confirm_task` en vóór `agent_loop` een vast genummerd plan met één tekst-only request
+  aan het snelle model. Maximaal 12 stappen van 180 tekens, maar reserveer twee iteraties van
+  `agent_max_steps` voor verificatie en afronding; bij een budget onder drie stappen wordt expliciet
+  plannen overgeslagen. Weiger lege/ongeldige plannen en kap geen stappen stilletjes af. De planner
+  wacht in slices van 50 ms op de bestaande stop-epoch; een detached HTTP-request mag afronden, maar
+  zijn late plan wordt na een stop genegeerd. Bij een planningsfout logt de agent dat en valt hij
+  terug op het oude impliciete-checklistgedrag; een stop-epoch wint altijd. `Host::plan` toont het
+  plan in `JobInfo`, het statusvenster en het log. Geef dit vaste plan via `DecisionContext` bij elke
+  beslisprompt mee: volgorde en voorwaarden blijven leidend, werk de eerste onafgeronde stap
+  af en meld pas done wanneer alles op de huidige beelden is geverifieerd. Test parser en prompt
+  pure, zonder paid API-calls, en vermeld de extra request in de README.
 - `RunLog` bewaart de condensed acties en ruwe beslisantwoorden van de actieve taak. Houd de prompt
   begrensd (`bounded_lines`): elke stap blijft in de condensed log, oudere ruwe antwoorden kunnen bij
   het teksbudget worden weggelaten. Cross-task geheugen en actieve antwoorden zijn historische data,
@@ -118,38 +168,60 @@ wachtrij komen. `stop speech control` stopt ook de actieve opname.
 ## Gewoon chatten met de AI
 
 - De **Chat**-tab is een gewoon gesprek, geen nieuwe dicteer- of agentstack. Getypte berichten en
-  spraak gebruiken de bestaande opname/transcriptie en Mistral Chat Completions met de volledige
-  system/user/assistant-geschiedenis. Behoud de bestaande retry- en reasoning-modelafhandeling;
+  spraak gebruiken de bestaande opname/transcriptie en Mistral Chat Completions met de recente
+  system/user/assistant-geschiedenis binnen het requestbudget. Behoud de bestaande retry- en reasoning-modelafhandeling;
   een gewoon model krijgt temperatuur 0.7. Chat mocht roleplay doen, maar de systemprompt verbiedt
   doen alsof de AI een mens is en het claimen van pc-acties; die blijven in de aparte Agent.
-- `src/chat.rs` bewaart maximaal 100 berichten. Bij `save_chat_history` staan ze in
-  `%APPDATA\SpeechControl\chat.json`; anders worden nieuwe chatinhouden niet naar dat bestand of
-  `log.txt` geschreven. Een bestaand bestand blijft tot **Clear chat** bestaan; die knop wist
-  geheugen, bestand, tijdelijke bestanden en corrupt-backups. Neem een snapshot van de history en houd de mutex nooit tijdens webzoeken of
-  HTTP vast. Begrens naast het aantal berichten ook de totale requestgrootte; verwijder oude beurten
-  eerst en bewaar de nieuwste. Een corrupt bestand wordt waar mogelijk als `.corrupt` bewaard; als
+- `src/chat.rs` heeft geen limiet op het aantal lokaal bewaarde berichten. De Chat-UI rendert initieel
+  de nieuwste 100 met **Load older messages** voor oudere pagina's; wissen reset ook dat render-aantal.
+  Bij `save_chat_history` staat de volledige history in `%APPDATA\SpeechControl\chat.json`; anders worden
+  nieuwe chatinhouden niet naar dat bestand of `log.txt` geschreven. Een bestaand bestand blijft tot
+  **Clear chat** bestaan. `clear_in_dir` verwijdert `chat.json` en alle `chat.json.*`-artefacten in die
+  app-map, maar geen `log.txt`, screenshots of agentgeheugen. `CHAT_IO_LOCK` serialiseert add_user,
+  add_assistant en clear_in_dir met de vaste lockvolgorde I/O-lock vóór history-lock. Pas nadat elke
+  bestandsverwijdering slaagt, wist `Shared::clear_chat` ook geheugen, `chat_speech_context` en chatstatus;
+  bij een fout blijven geheugen en context behouden voor een nieuwe poging en toont de UI de fout. Neem
+  een snapshot van de history en houd de mutex nooit tijdens webzoeken of HTTP vast. Elke API-request is
+  begrensd tot 32.000 tekens; normalisatie leest recente history achterstevoren binnen dat budget en
+  verwijdert oude beurten eerst. add_user/add_assistant klonen en herschrijven nog steeds de volledige
+  history per bericht (O(n) per save); dat is bewust gedocumenteerd en mag niet stilletjes met een nieuwe
+  berichtenlimiet worden "opgelost". Een corrupt bestand wordt waar mogelijk als `.corrupt` bewaard; als
   dat mislukt volgt een waarschuwing en wordt overschrijven geblokkeerd tot **Clear chat**.
 - Optioneel webzoeken (`chat_web`, standaard uit) zoekt bij **elk** chatbericht via DuckDuckGo
   Instant Answer en daarna HTML-resultaten, niet via een veronderstelde Mistral
   Chat-Completions-websearch. Maak dat query-verkeer expliciet in de UI. Toon maximaal vijf bronnen
   met zichtbare URL's. Bij geen resultaten of een fout krijgt de gebruiker een duidelijke waarschuwing;
   verzin geen actuele informatie of bronnen.
-- Spraakchat gebruikt één batchopname per bericht en maximaal 6 beurten inclusief het eerste
-  bericht. Getypt chat volgt `chat_continuous`. Vraag en antwoord hebben een owner (`Agent` of
+- Spraakchat gebruikt één batchopname per bericht zonder beurtlimiet. `chat_silence_s` (standaard 1.2
+  seconde; UI 0.5–10) geldt voor de eerste opname en vervolgvragen; handmatig stoppen blijft bestaan.
+  Getypt chat volgt `chat_continuous`. Vraag en antwoord hebben een owner (`Agent` of
   `Chat`) en een unieke question-id; alleen de eigenaar en het exacte gerenderde question-id mogen
   het antwoord consumeren. Agent/chat delen één vraagslot zodat ze niet tegelijk een microfoon
   openen. Tijdens een chatvervolgvraag wordt getypte tekst via de owner-controlled answer-helper
   het antwoord, niet een tweede parallelle request. Ook ná transcriptie wint een intijd getypt
-  antwoord of stop van de oudere audio. `stop`, `stop task` en de ingestelde stopzinnen moeten ook
-  tijdens een request of vervolgbeurt meteen de chat stoppen; `stop_all` leegt beide wachtrijen en
-  de monotone stop-epoch verhindert oude responses.
+  antwoord of stop van de oudere audio. `stop`, `stop task`, `stop chat`, `stop speech control`,
+  `stop speechcontrol` en de ingestelde stopzinnen moeten ook tijdens een request of vervolgbeurt
+  meteen de chat stoppen; `stop_all` leegt beide wachtrijen en de monotone stop-epoch verhindert
+  oude responses.
 - Elke opname heeft een `CaptureKind`; dicteer-, agent- en chat-hotkeys mogen alleen hun eigen
   sessie afronden. Een globale stop annuleert een chatopname in plaats van zijn epoch te verversen.
   Read-aloud/start spraak wordt geweigerd tijdens een vraag en de antwoordrecorder gooit audio weg
   terwijl een stem actief is, zodat voorgelezen tekst nooit als toestemming wordt geïnterpreteerd.
-  **Clear chat** is geblokkeerd zolang de chatworker draait of er berichten in de wachtrij staan.
+  **Clear chat** en **Clear chat history** gebruiken dezelfde route en zijn geblokkeerd zolang de
+  chatworker draait, er berichten in de wachtrij staan of een spraakbericht wordt opgenomen.
 - Test request-opbouw, history en webparsers zonder paid API-calls. Een live DuckDuckGo-test mag
   zonder Mistral-credits; een live Mistral-chat/roleplay-test niet stilletjes claimen als gedraaid.
+
+## Gekozen stem zonder stille providerwissel
+
+- `TtsProvider` is strict voor zowel `SpeechCmd::Speak` als `SpeechCmd::Say`. Bij Mistral hoort
+  uitsluitend `api::mistral_speech` via `fetch`/`play`; `speak_windows` wordt alleen gebruikt wanneer
+  Windows expliciet is gekozen. Kies bij `Say` op het afspeelmoment opnieuw via `select_wav`, zodat
+  items uit een oude wachtrij na een providerwissel nooit de nieuwe keuze omzeilen; haal ontbrekende
+  Mistral-audio alsnog op. Bouw nooit een Windows-fallback in na een Mistral-fout of timeout.
+  Log de Mistral-fout en laat de `done`-sender vallen, zodat wachtende agent- en chatvragen niet
+  geblokkeerd raken. Houd de providermatches expliciet en test het foutpad via `cargo test speech::tests`
+  zonder paid API-calls.
 
 ## Verhoog de versie één keer per afgeronde taak
 

@@ -6,7 +6,7 @@ use crate::config::{
 };
 use crate::engine::{Cmd, Shared, State};
 use crate::uia::Source;
-use crate::{agent, audio, chat, history, input, overlay, update, vision, win};
+use crate::{agent, audio, history, input, overlay, update, vision, win};
 use crossbeam_channel::Sender;
 use eframe::egui::{self, Color32, RichText, vec2};
 use global_hotkey::hotkey::HotKey;
@@ -30,6 +30,8 @@ enum Tab {
 }
 
 type Slot<T> = Arc<Mutex<Option<Result<T, String>>>>;
+
+const CHAT_PAGE_MESSAGES: usize = 100;
 
 pub struct App {
     shared: Arc<Shared>,
@@ -56,6 +58,8 @@ pub struct App {
     on_top_applied: bool,
     agent_task: String,
     chat_input: String,
+    /// Aantal nieuwste berichten dat in de Chat-view wordt gerenderd.
+    chat_visible: usize,
     /// Getypt antwoord op een vraag van de AI.
     answer: String,
     ai_click_text: String,
@@ -122,6 +126,7 @@ impl App {
             on_top_applied: false,
             agent_task: String::new(),
             chat_input: String::new(),
+            chat_visible: CHAT_PAGE_MESSAGES,
             answer: String::new(),
             ai_click_text: String::new(),
             hist_selected: None,
@@ -330,27 +335,58 @@ impl App {
     }
 
     fn update_banner(&mut self, ui: &mut egui::Ui) {
-        let result = self.update_result.lock().unwrap().clone();
-        let message = match result {
-            Some(Ok(update::UpdateResult::Checked(check))) if check.available => Some(format!(
-                "Update available: SpeechControl {} (build {})",
-                check.release.version,
-                update::short_commit(&check.release.commit)
-            )),
-            Some(Ok(update::UpdateResult::Downloaded(downloaded))) => Some(format!(
-                "Update downloaded and verified: SpeechControl {}. Open Settings -> Updates to install it.",
-                downloaded.release.version
-            )),
-            _ => None,
-        };
-        if let Some(message) = message {
+        enum Action {
+            Download(update::ReleaseInfo),
+            Install(update::DownloadedUpdate),
+        }
+        if self.update_busy.load(Ordering::Relaxed) {
+            let stage = self.update_stage.lock().unwrap().clone();
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(Color32::from_rgb(230, 160, 40), message);
-                if ui.small_button("Open update settings").clicked() {
+                ui.spinner();
+                ui.colored_label(
+                    Color32::from_rgb(230, 160, 40),
+                    if stage.is_empty() { "Updating SpeechControl..." } else { stage.as_str() },
+                );
+                if ui.small_button("Update settings").clicked() {
                     self.tab = Tab::Settings;
                 }
             });
+            return;
         }
+        let result = self.update_result.lock().unwrap().clone();
+        let (message, action) = match result {
+            Some(Ok(update::UpdateResult::Checked(check))) if check.available => (
+                format!(
+                    "Update available: SpeechControl {} (build {})",
+                    check.release.version,
+                    update::short_commit(&check.release.commit)
+                ),
+                Action::Download(check.release),
+            ),
+            Some(Ok(update::UpdateResult::Downloaded(downloaded))) => (
+                format!("Update downloaded and verified: SpeechControl {}.", downloaded.release.version),
+                Action::Install(downloaded),
+            ),
+            _ => return,
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(Color32::from_rgb(230, 160, 40), message);
+            match &action {
+                Action::Download(release) => {
+                    if ui.small_button("Download update").clicked() {
+                        self.start_update_download(release.clone());
+                    }
+                }
+                Action::Install(downloaded) => {
+                    if ui.small_button("Install and restart").clicked() {
+                        self.install_update(downloaded);
+                    }
+                }
+            }
+            if ui.small_button("Update settings").clicked() {
+                self.tab = Tab::Settings;
+            }
+        });
     }
 
     fn update_section(&mut self, ui: &mut egui::Ui) {
@@ -373,8 +409,9 @@ impl App {
         let busy = self.update_busy.load(Ordering::Relaxed);
         let stage = self.update_stage.lock().unwrap().clone();
         let result = self.update_result.lock().unwrap().clone();
+        let check_label = if self.cfg.auto_update_download { "Check and download updates" } else { "Check for updates" };
         ui.horizontal(|ui| {
-            if ui.add_enabled(!busy, egui::Button::new("Check for updates")).clicked() {
+            if ui.add_enabled(!busy, egui::Button::new(check_label)).clicked() {
                 self.start_update_check();
             }
             if ui.button("Open GitHub release").clicked() {
@@ -736,6 +773,21 @@ impl App {
     }
 
     // ------------------------------------------------------------------ chat
+    fn chat_clear_busy(&self) -> bool {
+        self.shared.chat_busy() || self.shared.chat_recording.load(Ordering::Relaxed)
+    }
+
+    fn clear_chat_history(&mut self) {
+        match self.shared.clear_chat() {
+            Ok(()) => {
+                self.chat_input.clear();
+                self.chat_visible = CHAT_PAGE_MESSAGES;
+                self.shared.log("Chat history cleared".into());
+            }
+            Err(e) => self.shared.log(format!("Clearing chat failed: {e}")),
+        }
+    }
+
     fn tab_chat(&mut self, ui: &mut egui::Ui) {
         ui.heading("Chat with the AI");
         ui.label(
@@ -744,13 +796,23 @@ impl App {
         );
         ui.add_space(6.0);
 
-        let entries = self.shared.chat.lock().unwrap().messages().to_vec();
+        let history = self.shared.chat.lock().unwrap();
+        let total = history.messages().len();
+        let first = total.saturating_sub(self.chat_visible);
+        let entries = history.messages()[first..].to_vec();
+        drop(history);
+        let mut load_older = false;
         egui::ScrollArea::vertical()
             .id_salt("chat-history")
             .max_height(330.0)
             .stick_to_bottom(true)
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if first > 0 {
+                    if ui.button(format!("Load older messages ({first} remaining)")).clicked() {
+                        load_older = true;
+                    }
+                }
                 if entries.is_empty() {
                     ui.label(RichText::new("No chat messages yet. Type below or use Voice message.").weak());
                 }
@@ -780,6 +842,9 @@ impl App {
                     ui.add_space(4.0);
                 }
             });
+        if load_older {
+            self.chat_visible = self.chat_visible.saturating_add(CHAT_PAGE_MESSAGES);
+        }
 
         ui.add_space(6.0);
         let mut send = false;
@@ -809,16 +874,13 @@ impl App {
             if ui.button("Stop AI").clicked() {
                 let _ = self.tx.send(Cmd::StopAgent);
             }
-            let busy = self.shared.chat_busy();
+            let busy = self.chat_clear_busy();
             if ui.add_enabled(!busy, egui::Button::new("Clear chat")).clicked() {
-                match chat::clear(&self.shared.chat) {
-                    Ok(()) => self.shared.log("Chat history cleared".into()),
-                    Err(e) => self.shared.log(format!("Clearing chat failed: {e}")),
-                }
+                self.clear_chat_history();
             }
         });
         ui.label(
-            RichText::new("Voice message records one complete message and then allows up to 6 turns in total, including the first message. Say ‘stop’ or ‘stop task’ to end the conversation.")
+            RichText::new("Voice messages are sent after the configured silence. Continuous voice chat has no turn limit; say ‘stop’, ‘stop task’, ‘stop chat’, ‘stop speech control’ or ‘stop speechcontrol’ to end the conversation.")
                 .weak(),
         );
         if self.shared.chat_busy() {
@@ -840,10 +902,15 @@ impl App {
         ui.checkbox(&mut c.chat_web, "Search DuckDuckGo for every chat message and show sources (the query leaves this PC)");
         ui.checkbox(&mut c.chat_speak, "Read chat answers aloud");
         ui.checkbox(&mut c.chat_continuous, "After a chat message, also listen for a spoken follow-up (after any recording ends)");
+        ui.horizontal(|ui| {
+            ui.label("Auto-send voice messages after");
+            ui.add(egui::Slider::new(&mut c.chat_silence_s, 0.5..=10.0).suffix(" s").step_by(0.1));
+            ui.label("of silence");
+        });
         ui.checkbox(&mut c.save_chat_history, "Save chat history locally on this PC");
         ui.label(
             RichText::new(format!(
-                "History: {} (maximum 100 messages). Web lookup uses DuckDuckGo; chat answers use your Mistral key.",
+                "History: {} (no message-count limit; old context is omitted when an API request reaches its size limit). Web lookup uses DuckDuckGo; chat answers use your Mistral key.",
                 config::app_dir().join("chat.json").display()
             ))
             .weak(),
@@ -906,6 +973,7 @@ impl App {
                     ui.text_edit_singleline(&mut c.mistral_voice);
                     ui.end_row();
                 });
+                ui.label(RichText::new("Mistral only: request errors are logged instead of switching to a Windows voice.").weak());
                 ui.horizontal(|ui| {
                     if ui.button("Fetch voices").clicked() {
                         let (slot, key, loading) = (self.voices.clone(), c.mistral_key.trim().to_string(), self.voices_loading.clone());
@@ -1302,7 +1370,9 @@ impl App {
         ui.add_enabled(!c.agent_confirm_start, egui::Checkbox::new(&mut c.agent_repeat, "Repeat my task before starting"));
         ui.checkbox(&mut c.agent_confirm_start, "Wait for my \"yes\" before starting a task");
         ui.checkbox(&mut c.mute_while_talking, "Ignore the microphone while the AI talks")
-            .on_hover_text("Keeps the AI from hearing itself through your speakers. With headphones you can turn this off, so you can keep dictating while it talks.");
+            .on_hover_text("Protects separate answer and chat recorders from speaker echo. Normal dictation can override this with the headphone barge-in option below.");
+        ui.checkbox(&mut c.dictation_barge_in, "Let voice input interrupt AI speech (use with headphones)")
+            .on_hover_text("Your voice immediately silences the AI so you can say stop task or stop speechcontrol. Disable this with speakers to avoid hearing and recognizing the AI's own voice.");
         ui.checkbox(&mut c.status_panel, "Show a small status panel on the screen with the mouse (busy / waiting for you / ready; questions always appear)");
         ui.add_enabled(c.status_panel, egui::Checkbox::new(&mut c.status_always, "Keep it visible (small) while it is ready for the next task"));
         ui.label(RichText::new("The voice is the one from the Read aloud tab.").weak());
@@ -1420,6 +1490,10 @@ impl App {
                 agent::clear_task_memory();
                 self.shared.log("Agent task memory cleared".into());
             }
+            let chat_busy = self.chat_clear_busy();
+            if ui.add_enabled(!chat_busy, egui::Button::new("Clear chat history")).clicked() {
+                self.clear_chat_history();
+            }
         });
         ui.separator();
         let entries = history::snapshot();
@@ -1495,7 +1569,8 @@ fn step_editor(
     ui.label(RichText::new(step.label()).strong());
     match step {
         Step::Keys { keys } => {
-            ui.add(egui::TextEdit::singleline(keys).desired_width(140.0).hint_text("ctrl+shift+s"));
+            ui.add(egui::TextEdit::singleline(keys).desired_width(140.0).hint_text("ctrl+shift+s, f11 or f 5"))
+                .on_hover_text("Keys and combinations, including F1 through F24");
             if let Err(e) = input::validate_combo(keys) {
                 ui.colored_label(Color32::LIGHT_RED, e);
             }

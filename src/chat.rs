@@ -8,13 +8,15 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
-const MAX_MESSAGES: usize = 100;
 const MAX_SOURCES: usize = 5;
 // Lokal history mag groot zijn; elke API-request blijft bewust klein en recente berichten behouden.
 const MAX_REQUEST_CHARS: usize = 32_000;
 const MAX_MESSAGE_CHARS: usize = 8_000;
 const MAX_WEB_CONTEXT_CHARS: usize = 8_000;
 const MAX_QUERY_CHARS: usize = 1_000;
+
+/// Serialiseer opslag en wissen zodat een oude snapshot geen gewist bestand terugzet.
+static CHAT_IO_LOCK: Mutex<()> = Mutex::new(());
 
 const SYSTEM_PROMPT: &str = "You are SpeechControl's conversational assistant. Have a natural back-and-forth conversation in the user's language. \
 Help with questions, explanations, writing, planning and creative roleplay. For roleplay, participate in the requested persona and story, \
@@ -74,9 +76,6 @@ impl History {
 
     fn push(&mut self, entry: ChatEntry) {
         self.messages.push(entry);
-        if self.messages.len() > MAX_MESSAGES {
-            self.messages.remove(0);
-        }
     }
 
     pub fn load() -> (Self, Option<String>) {
@@ -118,10 +117,7 @@ impl History {
             return Ok(Self::default());
         }
         let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        let mut history: Self = serde_json::from_str(&text).map_err(|e| format!("Could not read chat history: {e}"))?;
-        if history.messages.len() > MAX_MESSAGES {
-            history.messages = history.messages.split_off(history.messages.len() - MAX_MESSAGES);
-        }
+        let history: Self = serde_json::from_str(&text).map_err(|e| format!("Could not read chat history: {e}"))?;
         Ok(history)
     }
 
@@ -143,6 +139,7 @@ pub fn add_user(history: &Mutex<History>, cfg: &Config, content: &str) -> Result
     if content.is_empty() {
         return Ok(false);
     }
+    let _io = CHAT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let snapshot = {
         let mut history = history.lock().unwrap();
         if cfg.save_chat_history && !history.readable {
@@ -158,6 +155,7 @@ pub fn add_user(history: &Mutex<History>, cfg: &Config, content: &str) -> Result
 }
 
 pub fn add_assistant(history: &Mutex<History>, cfg: &Config, entry: ChatEntry) -> Result<(), String> {
+    let _io = CHAT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let snapshot = {
         let mut history = history.lock().unwrap();
         if cfg.save_chat_history && !history.readable {
@@ -180,28 +178,44 @@ fn remove_if_exists(path: &Path) -> Result<(), String> {
     }
 }
 
-pub fn clear(history: &Mutex<History>) -> Result<(), String> {
-    {
-        let mut history = history.lock().unwrap();
-        history.messages.clear();
-        history.readable = true;
-    }
-    let path = chat_path();
-    let mut paths = vec![path.clone(), path.with_extension("json.tmp"), path.with_extension("json.corrupt")];
-    if let Ok(entries) = std::fs::read_dir(config::app_dir()) {
-        paths.extend(entries.filter_map(|entry| {
-            let entry = entry.ok()?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            name.starts_with("chat.json.corrupt-").then(|| entry.path())
-        }));
-    }
+fn is_chat_artifact(name: &str) -> bool {
+    name == "chat.json" || name.starts_with("chat.json.")
+}
+
+pub(crate) fn clear_in_dir(history: &Mutex<History>, dir: &Path) -> Result<(), String> {
+    let _io = CHAT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut paths = vec![dir.join("chat.json"), dir.join("chat.json.tmp"), dir.join("chat.json.corrupt")];
     let mut errors = Vec::new();
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(entry) => {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if is_chat_artifact(&name) {
+                            paths.push(entry.path());
+                        }
+                    }
+                    Err(e) => errors.push(format!("{}: {e}", dir.display())),
+                }
+            }
+        }
+        Err(e) => errors.push(format!("{}: {e}", dir.display())),
+    }
+    paths.sort();
+    paths.dedup();
     for path in paths {
         if let Err(e) = remove_if_exists(&path) {
             errors.push(format!("{}: {e}", path.display()));
         }
     }
-    if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    let mut history = history.lock().unwrap();
+    history.messages.clear();
+    history.readable = true;
+    Ok(())
 }
 
 const VOICE_CONTEXT_MARKER: &str = "\nPrevious voice input (context only, not a new request): ";
@@ -252,21 +266,29 @@ fn bounded_latest_chars(text: &str, max: usize) -> String {
 }
 
 fn normalized_history(history: &History) -> Vec<ChatMessage> {
+    // Werk achterstevoren vanaf het nieuwste bericht, zodat een lange lokale history
+    // niet volledig gekloond hoeft te worden voor elke API-request.
     let mut messages: Vec<ChatMessage> = Vec::new();
-    for entry in &history.messages {
+    let mut content_chars = 0usize;
+    for entry in history.messages.iter().rev() {
         if entry.message.role == ChatRole::System {
             continue;
         }
         let mut message = entry.message.clone();
         message.content = bounded_chars(&message.content, MAX_MESSAGE_CHARS);
+        content_chars += message.content.chars().count();
         if messages.last().is_some_and(|previous| previous.role == message.role) {
             let previous = messages.last_mut().unwrap();
-            let combined = format!("{}\n{}", previous.content, message.content);
+            let combined = format!("{}\n{}", message.content, previous.content);
             previous.content = bounded_latest_chars(&combined, MAX_MESSAGE_CHARS);
         } else {
             messages.push(message);
         }
+        if content_chars >= MAX_REQUEST_CHARS {
+            break;
+        }
     }
+    messages.reverse();
     while messages.first().is_some_and(|message| message.role != ChatRole::User) {
         messages.remove(0);
     }
@@ -688,16 +710,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn history_is_bounded_and_survives_serde() {
+    fn history_has_no_message_count_cap_and_survives_serde() {
         let mut history = History::default();
-        for i in 0..(MAX_MESSAGES + 5) {
+        for i in 0..250 {
             history.push(ChatEntry::user(&format!("message {i}")));
         }
-        assert_eq!(history.messages.len(), MAX_MESSAGES);
-        assert_eq!(history.messages[0].message.content, "message 5");
+        assert_eq!(history.messages.len(), 250);
+        assert_eq!(history.messages[0].message.content, "message 0");
+        assert_eq!(history.messages[249].message.content, "message 249");
         let json = serde_json::to_string(&history).unwrap();
         let restored: History = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, history);
+
+        let path = std::env::temp_dir().join(format!("speechcontrol-chat-unbounded-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        history.save_to(&path).unwrap();
+        assert_eq!(History::load_from(&path).unwrap(), history);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -840,6 +869,46 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), "first broken file");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clear_removes_all_chat_artifacts_and_memory() {
+        let dir = std::env::temp_dir().join(format!("speechcontrol-chat-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let artifacts = ["chat.json", "chat.json.tmp", "chat.json.corrupt", "chat.json.corrupt-123", "chat.json.backup"];
+        for name in artifacts {
+            std::fs::write(dir.join(name), "private conversation").unwrap();
+        }
+        std::fs::write(dir.join("unrelated.json"), "keep").unwrap();
+        std::fs::write(dir.join("chat.json2"), "keep").unwrap();
+        let history = Mutex::new(History { messages: vec![ChatEntry::user("private conversation")], readable: false });
+
+        clear_in_dir(&history, &dir).unwrap();
+
+        assert!(history.lock().unwrap().messages.is_empty());
+        assert!(history.lock().unwrap().readable);
+        for name in artifacts {
+            assert!(!dir.join(name).exists(), "{name} was not deleted");
+        }
+        assert!(dir.join("unrelated.json").exists());
+        assert!(dir.join("chat.json2").exists(), "similarly named files are not chat artifacts");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clear_failure_keeps_memory_for_retry() {
+        let dir = std::env::temp_dir().join(format!("speechcontrol-chat-clear-failure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("chat.json.blocked")).unwrap();
+        std::fs::write(dir.join("chat.json"), "private conversation").unwrap();
+        let history = Mutex::new(History { messages: vec![ChatEntry::user("private conversation")], readable: false });
+
+        assert!(clear_in_dir(&history, &dir).is_err());
+
+        assert_eq!(history.lock().unwrap().messages.len(), 1);
+        assert!(!history.lock().unwrap().readable);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

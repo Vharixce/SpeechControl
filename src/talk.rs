@@ -37,7 +37,7 @@ const EN: &[&str] = &[
 /// Laatst herkende taal (0 = nog onbekend), voor korte zinnen zonder herkenbare woorden.
 static LAST: AtomicU8 = AtomicU8::new(0);
 
-fn plain(s: &str) -> String {
+pub(crate) fn plain(s: &str) -> String {
     let t: String = s.to_lowercase().chars().map(|c| if c.is_alphanumeric() || c == '\'' { c } else { ' ' }).collect();
     t.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -97,6 +97,25 @@ const STOP: &[&str] = &[
 pub fn is_stop(text: &str) -> bool {
     let p = plain(text);
     STOP.contains(&p.as_str()) || STOP_AGENT.split(',').any(|phrase| plain(phrase) == p)
+}
+
+fn configured_stop_word(p: &str, cfg: &Config) -> bool {
+    cfg.stop_word.split(',').any(|phrase| {
+        let phrase = plain(phrase);
+        !phrase.is_empty() && phrase == p
+    })
+}
+
+/// Ook het exact ingestelde stopwoord geldt in dicteren, vragen en chat.
+pub fn is_stop_with_config(text: &str, cfg: &Config) -> bool {
+    let p = plain(text);
+    is_stop(text) || configured_stop_word(&p, cfg)
+}
+
+/// Deze zinnen stoppen naast de AI ook de actieve dicteeropname.
+pub fn is_recording_stop(text: &str, cfg: &Config) -> bool {
+    let p = plain(text);
+    matches!(p.as_str(), "stop speech control" | "stop speechcontrol") || configured_stop_word(&p, cfg)
 }
 
 /// Ja/nee herkennen. Bewust streng, want hiermee geef je toestemming: een "nee"-woord wint altijd,
@@ -181,10 +200,11 @@ impl Talk {
             return Some(Reply::Stopped);
         }
         let a = self.shared.take_answer(self.owner)?;
-        Some(if a.trim().is_empty() { Reply::Silent } else { interpret(&a, yes_no) })
+        Some(if a.trim().is_empty() { Reply::Silent } else { interpret_with_config(&a, yes_no, &self.cfg) })
     }
 
-    /// Spreek de vraag uit en wacht tot dat klaar is (of tot er al geantwoord is).
+    /// Spreek de vraag uit. Met demping wachten we op het einde; met een headset
+    /// kan de antwoordmicrofoon meteen meeluisteren en de stem onderbreken.
     fn speak_question(&self, text: &str, yes_no: bool) -> Option<Reply> {
         if self.cfg.talk == TalkLevel::Off {
             return None;
@@ -192,6 +212,9 @@ impl Talk {
         let (tx, rx) = bounded::<()>(1);
         let generation = speech::generation();
         self.say(text, Kind::Important, Some(tx));
+        if self.voice_barge_in() {
+            return None;
+        }
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(45) {
             match rx.recv_timeout(Duration::from_millis(40)) {
@@ -221,20 +244,29 @@ impl Talk {
         }
     }
 
-    /// Luister met een eigen opname naar het antwoord, tot je 1,2 s stil bent.
-    fn listen(&self, yes_no: bool) -> Heard {
-        let speech_wait = Instant::now();
-        while self.shared.speaking() && speech_wait.elapsed() < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(20));
+    fn voice_barge_in(&self) -> bool {
+        !self.cfg.mute_while_talking || self.cfg.dictation_barge_in
+    }
+
+    /// Luister met een eigen opname naar het antwoord tot de ingestelde stilte-drempel is bereikt.
+    fn listen(&self, yes_no: bool, silence_s: f32) -> Heard {
+        if self.cfg.mute_while_talking && !self.voice_barge_in() {
+            let speech_wait = Instant::now();
+            while self.shared.speaking() && speech_wait.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if self.shared.speaking() {
+                return Heard::Nothing;
+            }
+            std::thread::sleep(Duration::from_millis(150)); // nagalm van de stem
         }
-        if self.shared.speaking() {
-            return Heard::Nothing;
-        }
-        std::thread::sleep(Duration::from_millis(150)); // nagalm van de stem
-        if !cfg!(test) {
+        let speaking = self.shared.speaking();
+        if !cfg!(test) && !speaking {
             win::beep(1000, 70);
         }
-        std::thread::sleep(Duration::from_millis(220)); // de piep zelf niet opnemen
+        if self.cfg.mute_while_talking && !self.voice_barge_in() && !speaking {
+            std::thread::sleep(Duration::from_millis(220)); // met demping de piep en nagalm niet opnemen
+        }
         let mut rec = match Recorder::start(&self.cfg.input_device) {
             Ok(r) => Some(r),
             Err(e) => {
@@ -250,11 +282,12 @@ impl Talk {
         let mut start = Instant::now();
         // Zonder microfoon alleen op een klik wachten, dan met meer tijd
         let patience = Duration::from_secs(if rec.is_some() { 12 } else { 60 });
+        let mut interrupted = false;
         let heard = loop {
             if let Some(r) = self.clicked(yes_no) {
                 break Heard::Reply(r);
             }
-            if self.shared.speaking() {
+            if self.cfg.mute_while_talking && !self.voice_barge_in() && self.shared.speaking() {
                 // Nooit de stem van een ander programma of voorleesactie als antwoord herkennen.
                 if let Some(r) = rec.as_mut() {
                     let _ = r.drain();
@@ -271,12 +304,21 @@ impl Talk {
                 buf.extend(r.drain());
             }
             let mut pos = 0;
+            let mut restart = false;
             while buf.len() - pos >= FRAME {
                 let f = &buf[pos..pos + FRAME];
                 pos += FRAME;
                 let level = audio::rms(f);
                 self.shared.level.store(level.to_bits(), Ordering::Relaxed);
                 if level > self.cfg.vad_threshold {
+                    if self.voice_barge_in() && !interrupted && self.shared.speaking() {
+                        // Headset: jouw stem onderbreekt de AI. Gooi de audio vóór die
+                        // onderbreking weg en luister daarna naar het volledige antwoord.
+                        self.hush();
+                        interrupted = true;
+                        restart = true;
+                        break;
+                    }
                     voice += 1;
                     quiet = 0;
                 } else {
@@ -284,12 +326,24 @@ impl Talk {
                 }
                 all.extend_from_slice(f);
             }
+            if restart {
+                buf.clear();
+                all.clear();
+                voice = 0;
+                quiet = 0;
+                start = Instant::now();
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
             buf.drain(..pos);
             // "ja" is kort: 4 frames (0,12 s) is genoeg
-            if voice >= 4 && (quiet >= 40 || start.elapsed() > Duration::from_secs(40)) {
+            if voice >= 4 && (quiet >= silence_frames(silence_s) || start.elapsed() > Duration::from_secs(40)) {
                 break Heard::Audio(all);
             }
-            if voice < 4 && start.elapsed() > patience {
+            if voice < 4
+                && start.elapsed() > patience
+                && (!self.shared.speaking() || start.elapsed() > Duration::from_secs(120))
+            {
                 break Heard::Nothing;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -300,13 +354,35 @@ impl Talk {
         heard
     }
 
+    /// Wacht op een antwoord dat de bestaande dicteeropname via output_worker aanlevert.
+    fn wait_for_dictation_answer(&self, yes_no: bool) -> Reply {
+        self.shared.your_turn.store(true, Ordering::SeqCst);
+        self.shared.repaint();
+        let start = Instant::now();
+        let reply = loop {
+            if let Some(reply) = self.clicked(yes_no) {
+                break reply;
+            }
+            if start.elapsed() >= Duration::from_secs(60) {
+                break Reply::Silent;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        };
+        self.shared.your_turn.store(false, Ordering::SeqCst);
+        self.shared.repaint();
+        if reply != Reply::Silent {
+            self.hush();
+        }
+        reply
+    }
+
     fn ask_inner(&self, question: &str, yes_no: bool) -> Reply {
         let mut text = question.to_string();
         for round in 0..2 {
             if let Some(r) = self.speak_question(&text, yes_no) {
                 return r;
             }
-            match self.listen(yes_no) {
+            match self.listen(yes_no, 1.2) {
                 Heard::Reply(r) => return r,
                 Heard::Audio(samples) => {
                     if let Some(r) = self.clicked(yes_no) {
@@ -321,7 +397,7 @@ impl Talk {
                     match transcribed {
                         Ok(t) if plain(&t).chars().any(|c| c.is_alphanumeric()) => {
                             self.shared.log(format!("You answered: {}", t.trim()));
-                            let r = interpret(&t, yes_no);
+                            let r = interpret_with_config(&t, yes_no, &self.cfg);
                             // Iets onduidelijks van één of twee woorden op een ja/nee-vraag: nog eens vragen
                             let unclear = yes_no && matches!(r, Reply::Text(_)) && t.split_whitespace().count() <= 2;
                             if !unclear || round > 0 {
@@ -335,6 +411,23 @@ impl Talk {
                 Heard::Nothing => {}
             }
             text = format!("{} {question}", self.lang.pick("Ik heb je niet verstaan.", "I didn't catch that."));
+        }
+        Reply::Silent
+    }
+
+    fn ask_dictating_inner(&self, question: &str, yes_no: bool) -> Reply {
+        let mut text = question.to_string();
+        for round in 0..2 {
+            if let Some(reply) = self.speak_question(&text, yes_no) {
+                return reply;
+            }
+            let reply = self.wait_for_dictation_answer(yes_no);
+            if reply != Reply::Silent {
+                return reply;
+            }
+            if round == 0 {
+                text = format!("{} {question}", self.lang.pick("Ik heb je niet verstaan.", "I didn't catch that."));
+            }
         }
         Reply::Silent
     }
@@ -385,73 +478,82 @@ impl Talk {
     /// Getypt antwoord en stop gaan via dezelfde vraagstatus als bij de agent.
     fn chat_follow_up(&self, answer: &str) -> Reply {
         let sh = &self.shared;
-        let wait_start = Instant::now();
-        while sh.recording.load(Ordering::SeqCst) && wait_start.elapsed() < Duration::from_secs(8) {
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        if sh.recording.load(Ordering::SeqCst) {
-            sh.log("Chat follow-up skipped because another recording is still active".into());
-            return Reply::Silent;
+        if !sh.dictating() {
+            let wait_start = Instant::now();
+            while sh.recording.load(Ordering::SeqCst) && wait_start.elapsed() < Duration::from_secs(8) {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            if sh.recording.load(Ordering::SeqCst) {
+                sh.log("Chat follow-up skipped because another recording is still active".into());
+                return Reply::Silent;
+            }
         }
         let question = Question {
             id: 0,
             text: "Your turn — speak or type a follow-up".into(),
             yes_no: false,
             owner: QuestionOwner::Chat,
+            asked_at: Instant::now(),
         };
         if !self.claim_question(question) {
             return if agent::stopped() { Reply::Stopped } else { Reply::Silent };
         }
-        if sh.recording.load(Ordering::SeqCst) {
+        let dictating = sh.dictating();
+        if sh.recording.load(Ordering::SeqCst) && !dictating {
             sh.clear_question(QuestionOwner::Chat);
             sh.log("Chat follow-up skipped because another recording is active".into());
             sh.repaint();
             return Reply::Silent;
         }
         sh.repaint();
-        let r = self.chat_follow_up_inner(answer);
+        let r = self.chat_follow_up_inner(answer, dictating);
         sh.clear_question(QuestionOwner::Chat);
         sh.repaint();
         r
     }
 
-    fn chat_follow_up_inner(&self, answer: &str) -> Reply {
+    fn chat_follow_up_inner(&self, answer: &str, dictating: bool) -> Reply {
         if self.cfg.chat_speak && !answer.trim().is_empty() && !agent::stopped() {
             let (tx, rx) = bounded::<()>(1);
             let spoken = short(answer, 4000);
             let generation = speech::generation();
             self.say_chat(&spoken, Some(tx));
-            let start = Instant::now();
-            // Lange antwoorden mogen niet midden in de stem worden afgekapt.
-            let timeout = Duration::from_secs(60 + spoken.chars().count() as u64 / 10);
-            loop {
-                if speech::generation() != generation {
-                    // Stop speaking breekt alleen het voorlezen af; een continu gesprek luistert daarna verder.
-                    break;
-                }
-                match rx.recv_timeout(Duration::from_millis(40)) {
-                    Ok(()) => break,
-                    Err(RecvTimeoutError::Disconnected) => break,
-                    Err(RecvTimeoutError::Timeout) => {}
-                }
-                if let Some(r) = self.clicked(false) {
-                    self.hush();
-                    return r;
-                }
-                if agent::stopped() {
-                    self.hush();
-                    return Reply::Stopped;
-                }
-                if start.elapsed() >= timeout {
-                    self.hush();
-                    return Reply::Silent;
+            if self.cfg.mute_while_talking && !self.voice_barge_in() {
+                let start = Instant::now();
+                // Met demping wordt een lang antwoord uitgelezen; een headset kan onderbreken.
+                let timeout = Duration::from_secs(60 + spoken.chars().count() as u64 / 10);
+                loop {
+                    if speech::generation() != generation {
+                        // Stop speaking breekt alleen het voorlezen af; een continu gesprek luistert daarna verder.
+                        break;
+                    }
+                    match rx.recv_timeout(Duration::from_millis(40)) {
+                        Ok(()) => break,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                        Err(RecvTimeoutError::Timeout) => {}
+                    }
+                    if let Some(r) = self.clicked(false) {
+                        self.hush();
+                        return r;
+                    }
+                    if agent::stopped() {
+                        self.hush();
+                        return Reply::Stopped;
+                    }
+                    if start.elapsed() >= timeout {
+                        self.hush();
+                        return Reply::Silent;
+                    }
                 }
             }
         }
         if agent::stopped() {
             return Reply::Stopped;
         }
-        match self.listen(false) {
+        if dictating {
+            return self.wait_for_dictation_answer(false);
+        }
+        match self.listen(false, self.cfg.chat_silence_s) {
             Heard::Reply(r) => r,
             Heard::Audio(samples) => {
                 if let Some(r) = self.clicked(false) {
@@ -465,7 +567,7 @@ impl Talk {
                 match transcribed {
                     Ok(t) if plain(&t).chars().any(|c| c.is_alphanumeric()) => {
                         self.shared.log("Chat follow-up received".into());
-                        interpret(&t, false)
+                        interpret_with_config(&t, false, &self.cfg)
                     }
                     Ok(_) => Reply::Silent,
                     Err(e) => {
@@ -477,6 +579,11 @@ impl Talk {
             Heard::Nothing => Reply::Silent,
         }
     }
+}
+
+/// Aantal VAD-frames van 30 ms dat bij de ingestelde stilte hoort.
+fn silence_frames(seconds: f32) -> u32 {
+    (seconds.clamp(0.1, 30.0) * 1000.0 / 30.0).ceil() as u32
 }
 
 /// Instellingen om een antwoord te herkennen: de taal is al bekend (bij één woord is die lastig te
@@ -506,6 +613,14 @@ fn interpret(text: &str, want_yes_no: bool) -> Reply {
     Reply::Text(text.trim().to_string())
 }
 
+fn interpret_with_config(text: &str, want_yes_no: bool, cfg: &Config) -> Reply {
+    if is_stop_with_config(text, cfg) {
+        Reply::Stopped
+    } else {
+        interpret(text, want_yes_no)
+    }
+}
+
 impl Host for Talk {
     fn log(&self, msg: String) {
         self.shared.log(msg);
@@ -519,6 +634,14 @@ impl Host for Talk {
         if let Some(j) = self.shared.job.lock().unwrap().as_mut() {
             j.step = Some((n, max));
         }
+        self.shared.repaint();
+    }
+
+    fn plan(&self, text: &str) {
+        if let Some(j) = self.shared.job.lock().unwrap().as_mut() {
+            j.plan = text.to_string();
+        }
+        self.shared.log(format!("Plan:\n{text}"));
         self.shared.repaint();
     }
 
@@ -539,21 +662,25 @@ impl Host for Talk {
     fn ask(&self, question: &str, yes_no: bool) -> Reply {
         let sh = &self.shared;
         sh.log(format!("AI asks: {question}"));
-        // Laat je eerst uitpraten; daarna luistert het dicteren niet meer mee tot je geantwoord hebt
+        // Laat je eerst uitpraten; een lopende dicteeropname levert daarna het antwoord.
         let t = Instant::now();
         while sh.user_is_talking() && t.elapsed() < Duration::from_secs(8) {
             std::thread::sleep(Duration::from_millis(50));
         }
-        let claimed = self.claim_question(Question { id: 0, text: question.into(), yes_no, owner: QuestionOwner::Agent });
+        let claimed = self.claim_question(Question { id: 0, text: question.into(), yes_no, owner: QuestionOwner::Agent, asked_at: Instant::now() });
         let r = if !claimed {
             if agent::stopped() { Reply::Stopped } else { Reply::Silent }
-        } else if sh.recording.load(Ordering::SeqCst) {
+        } else if sh.recording.load(Ordering::SeqCst) && !sh.dictating() {
             sh.clear_question(QuestionOwner::Agent);
             sh.log("Agent question skipped because another recording is active".into());
             Reply::Silent
         } else {
             sh.repaint();
-            let r = self.ask_inner(question, yes_no);
+            let r = if sh.dictating() {
+                self.ask_dictating_inner(question, yes_no)
+            } else {
+                self.ask_inner(question, yes_no)
+            };
             if r == Reply::Stopped {
                 stop_all(sh);
             }
@@ -617,6 +744,26 @@ impl ChatJobs {
     }
 }
 
+/// Beantwoord stop- en statusvragen voordat een jobvorm een agentscherm start.
+fn handle_immediate_task(shared: &Arc<Shared>, cfg: &Config, text: &str) -> bool {
+    if is_stop_with_config(text, cfg) {
+        stop_all(shared);
+        return true;
+    }
+    if !is_status_question(text) {
+        return false;
+    }
+    let talk = Talk::new(shared, cfg, text);
+    let l = talk.lang;
+    let busy = shared.job.lock().unwrap().clone();
+    let msg = status_text(l, busy.as_ref(), shared.waiting());
+    shared.log(msg.clone());
+    if cfg.talk != TalkLevel::Off {
+        talk.say(&msg, Kind::Important, None);
+    }
+    true
+}
+
 /// Geef een taak op met de epoch van het oorspronkelijke acceptatiemoment.
 /// "ben je klaar?" en "stop" worden meteen beantwoord, ook na een eerdere stop.
 pub fn submit_at(shared: &Arc<Shared>, job: Job, epoch: u64) {
@@ -625,17 +772,7 @@ pub fn submit_at(shared: &Arc<Shared>, job: Job, epoch: u64) {
     let l = talk.lang;
     let busy = shared.job.lock().unwrap().clone();
     if let Job::Task(t) = &job {
-        if is_stop(t) {
-            stop_all(shared);
-            return;
-        }
-        if is_status_question(t) {
-            let msg = status_text(l, busy.as_ref(), shared.waiting());
-            shared.log(msg.clone());
-            // Niet via `tell`: dat zou de regel "waar is hij mee bezig" overschrijven
-            if cfg.talk != TalkLevel::Off {
-                talk.say(&msg, Kind::Important, None);
-            }
+        if handle_immediate_task(shared, &cfg, t) {
             return;
         }
     }
@@ -682,15 +819,18 @@ fn status_text(l: Lang, busy: Option<&JobInfo>, waiting: usize) -> String {
 
 /// Stop de huidige taak en vergeet de wachtrij.
 pub fn stop_all(shared: &Shared) {
+    // De stem hoeft niet op worker- of wachtrijlocks te wachten.
+    if let Some(tx) = shared.speech.get() {
+        let _ = tx.send(SpeechCmd::Stop);
+    }
     {
         let mut jobs = shared.jobs.lock().unwrap();
         jobs.waiting.clear();
         let mut chat_jobs = shared.chat_jobs.lock().unwrap();
         chat_jobs.waiting.clear();
+        // Workers accepteren werk onder deze zelfde lock; zo kan geen nieuwe taak
+        // tussen de stop en het legen van de wachtrij glippen.
         agent::request_stop();
-    }
-    if let Some(tx) = shared.speech.get() {
-        let _ = tx.send(SpeechCmd::Stop);
     }
     shared.log("Stopping the AI…".into());
 }
@@ -701,7 +841,8 @@ pub fn submit_chat(shared: &Arc<Shared>, text: String, continuous: bool, epoch: 
     if text.is_empty() {
         return;
     }
-    if is_stop(&text) {
+    let cfg = shared.cfg.read().unwrap().clone();
+    if is_stop_with_config(&text, &cfg) {
         stop_all(shared);
         return;
     }
@@ -753,27 +894,23 @@ fn chat_worker(shared: Arc<Shared>) {
     }
 }
 
-const MAX_CHAT_TURNS: usize = 6;
-
 fn run_chat(shared: &Arc<Shared>, first: String, continuous: bool) {
     let _active = ChatActive(shared.clone());
     shared.chat_running.store(true, Ordering::SeqCst);
     let cfg = shared.cfg.read().unwrap().clone();
     let talk = Talk::new_chat(shared, &cfg, &first);
     let mut next = Some((first, continuous));
-    let mut turns = 0usize;
     while let Some((text, continue_talking)) = next {
-        if agent::stopped() || turns >= MAX_CHAT_TURNS {
+        if agent::stopped() {
             break;
         }
         if text.trim().is_empty() {
             break;
         }
-        if is_stop(&text) {
+        if is_stop_with_config(&text, &cfg) {
             stop_all(shared);
             break;
         }
-        turns += 1;
         match chat::add_user(&shared.chat, &cfg, &text) {
             Ok(true) => {}
             Ok(false) => {
@@ -807,12 +944,9 @@ fn run_chat(shared: &Arc<Shared>, first: String, continuous: bool) {
                 shared.log("Chat answer received".into());
                 *shared.chat_status.lock().unwrap() = "Answer ready".into();
                 shared.repaint();
-                if !continue_talking || turns >= MAX_CHAT_TURNS {
+                if !continue_talking {
                     if cfg.chat_speak && !agent::stopped() {
                         talk.say_chat_when_idle(&answer);
-                    }
-                    if turns >= MAX_CHAT_TURNS {
-                        shared.log("Chat turn limit reached; send a new message to continue".into());
                     }
                     break;
                 }
@@ -864,6 +998,11 @@ pub(crate) fn run_job(shared: &Arc<Shared>, job: Job) {
         return;
     }
     let cfg = shared.cfg.read().unwrap().clone();
+    if let Job::Task(t) = &job {
+        if handle_immediate_task(shared, &cfg, t) {
+            return;
+        }
+    }
     let task = match job {
         Job::Click(instr, how) => {
             click(shared, &cfg, &instr, how);
@@ -971,9 +1110,86 @@ mod tests {
         assert!(is_stop("Laat maar."));
         assert!(is_stop("Stop task."));
         assert!(is_stop("stop speech control"));
+        assert!(is_stop("stop speechcontrol"));
+        assert!(is_stop("stop chat"));
+        assert!(!is_stop("stop chatging"));
         assert!(is_stop("stop de taak"));
         assert!(!is_stop("stop de muziek in Spotify"));
         assert!(!is_stop("stop the music in Spotify"));
+    }
+
+    #[test]
+    fn headphone_barge_in_overrides_answer_microphone_muting() {
+        let shared = Arc::new(Shared::default());
+        let cfg = Config { mute_while_talking: true, dictation_barge_in: true, ..Config::default() };
+        assert!(Talk::new_chat(&shared, &cfg, "chat").voice_barge_in());
+        let muted = Config { dictation_barge_in: false, ..cfg };
+        assert!(!Talk::new_chat(&shared, &muted, "chat").voice_barge_in());
+    }
+
+    #[test]
+    fn chat_silence_threshold_uses_thirty_ms_frames() {
+        assert_eq!(silence_frames(1.2), 40);
+        assert_eq!(silence_frames(2.0), 67);
+        assert_eq!(silence_frames(0.5), 17);
+        assert_eq!(silence_frames(0.0), 4, "invalid zero values stay bounded");
+    }
+
+    #[test]
+    fn configured_stop_words_apply_to_answers_and_chat() {
+        let mut cfg = Config::default();
+        cfg.stop_word = "stop dictating".into();
+        assert!(is_stop_with_config("Stop dictating.", &cfg));
+        assert!(!is_stop_with_config("stop dictating now", &cfg), "only the exact configured phrase stops");
+        assert_eq!(interpret_with_config("stop dictating", false, &cfg), Reply::Stopped);
+        assert_eq!(interpret_with_config("stop chat", false, &cfg), Reply::Stopped);
+        assert_eq!(interpret_with_config("hello", false, &cfg), Reply::Text("hello".into()));
+        assert!(is_recording_stop("stop speechcontrol", &cfg));
+        assert!(is_recording_stop("stop dictating", &cfg));
+        assert!(!is_recording_stop("stop task", &cfg));
+        assert!(!is_recording_stop("stop chat", &cfg));
+    }
+
+    #[test]
+    fn dictated_answers_complete_agent_and_chat_questions() {
+        let _lock = crate::agent::STOP_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = Arc::new(Shared::default());
+        shared.recording.store(true, Ordering::SeqCst);
+        let cfg = Config { talk: TalkLevel::Off, chat_speak: false, ..Config::default() };
+        *shared.cfg.write().unwrap() = cfg.clone();
+        let wait_for_question = |owner| {
+            for _ in 0..100 {
+                if shared.question.lock().unwrap().as_ref().is_some_and(|q| q.owner == owner) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("question was not claimed");
+        };
+
+        let agent_talk = Talk::new(&shared, &cfg, "task");
+        let agent = std::thread::spawn(move || agent_talk.ask("Continue?", true));
+        wait_for_question(QuestionOwner::Agent);
+        assert!(shared.answer_question(QuestionOwner::Agent, "yes".into()));
+        assert_eq!(agent.join().unwrap(), Reply::Yes);
+        assert!(shared.question.lock().unwrap().is_none());
+
+        let chat_talk = Talk::new_chat(&shared, &cfg, "chat");
+        let chat = std::thread::spawn(move || chat_talk.chat_follow_up("answer"));
+        wait_for_question(QuestionOwner::Chat);
+        assert!(shared.answer_question(QuestionOwner::Chat, "follow up".into()));
+        assert_eq!(chat.join().unwrap(), Reply::Text("follow up".into()));
+        assert!(shared.question.lock().unwrap().is_none());
+        assert!(!shared.your_turn.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn status_questions_are_answered_without_starting_a_job() {
+        let shared = Arc::new(Shared::default());
+        let cfg = Config { talk: TalkLevel::Off, ..Config::default() };
+        assert!(handle_immediate_task(&shared, &cfg, "are you done?"));
+        assert!(!shared.jobs.lock().unwrap().running);
+        assert!(shared.log.lock().unwrap().iter().any(|line| line.contains("I'm ready")));
     }
 
     /// Spreek korte antwoorden uit met de Mistral-stem en laat ze weer herkennen (geen microfoon, geen geluid).
@@ -1088,8 +1304,20 @@ mod tests {
     }
 
     #[test]
+    fn plan_status_preserves_numbered_lines() {
+        let shared = Arc::new(Shared::default());
+        shared.set_job(Some("task"));
+        let talk = Talk::new(&shared, &Config::default(), "task");
+        let plan = "1. Open the document\n2. Press f11\n3. Write the poem";
+        talk.plan(plan);
+        assert_eq!(shared.job.lock().unwrap().as_ref().unwrap().plan, plan);
+        assert!(shared.status().body.contains(plan));
+        shared.set_job(None);
+    }
+
+    #[test]
     fn status_sentences() {
-        let j = JobInfo { title: "open Steam.".into(), now: "Ik klik op Friends.".into(), step: None, since: Instant::now() };
+        let j = JobInfo { title: "open Steam.".into(), now: "Ik klik op Friends.".into(), plan: String::new(), step: None, since: Instant::now() };
         assert_eq!(status_text(Lang::Nl, Some(&j), 2), "Ik ben nog bezig met: open Steam. Ik klik op Friends. Aantal taken in de wachtrij: 2.");
         assert!(status_text(Lang::En, None, 0).starts_with("I'm ready"));
         assert_eq!(short("een twee drie vier", 10), "een twee…");

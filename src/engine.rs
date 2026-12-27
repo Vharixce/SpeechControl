@@ -41,6 +41,8 @@ pub enum Cmd {
     StopAgent,
     /// Geef nieuwe stukjes van de actieve opname een verse epoch na "stop task".
     RefreshEpoch,
+    /// Een exacte stopzin uit de aparte, snelle stop-probe.
+    StopProbe { session: u64, epoch: u64, text: String, spoken_end: Instant, buffer_end: Option<usize> },
     /// Antwoord op een vraag van de AI via een knop of het tekstveld (leeg = overslaan).
     Answer(String),
     /// Antwoord alleen als deze vraag nog steeds actief is.
@@ -60,6 +62,8 @@ pub struct Question {
     pub text: String,
     pub yes_no: bool,
     pub owner: QuestionOwner,
+    /// Moment waarop dit vraagslot daadwerkelijk is geclaimd.
+    pub asked_at: Instant,
 }
 
 /// Waar de AI nu mee bezig is.
@@ -68,6 +72,8 @@ pub struct JobInfo {
     pub title: String,
     /// Laatste gedachte of melding.
     pub now: String,
+    /// Vast genummerd plan dat bij deze taak hoort.
+    pub plan: String,
     /// Stap en maximum bij een agent-taak.
     pub step: Option<(u32, u32)>,
     pub since: Instant,
@@ -99,6 +105,16 @@ pub struct Status {
     pub yes_no: Option<bool>,
     pub question_owner: Option<QuestionOwner>,
     pub question_id: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct StopProbeMarker {
+    session: u64,
+    epoch: u64,
+    text: String,
+    spoken_end: Instant,
+    new_epoch: u64,
+    continue_session: bool,
 }
 
 #[derive(Default)]
@@ -137,6 +153,10 @@ pub struct Shared {
     pub chat_recording: AtomicBool,
     pub agent_recording: AtomicBool,
     pub chat_status: Mutex<String>,
+    /// Voorkomt dat dezelfde stop via de probe en de normale transcriptie dubbel wordt uitgevoerd.
+    stop_probes: Mutex<VecDeque<StopProbeMarker>>,
+    /// Vorige dicteertekst die als context voor een vervolgvraag kan dienen.
+    chat_speech_context: Mutex<Option<(Instant, String)>>,
     /// Zet een spatie voor de volgende getypte tekst (die sluit aan op de vorige).
     need_space: AtomicBool,
 }
@@ -174,6 +194,7 @@ impl Shared {
             return false;
         }
         question.id = self.next_question_id.fetch_add(1, Ordering::SeqCst) + 1;
+        question.asked_at = Instant::now();
         *self.answer.lock().unwrap() = None;
         *slot = Some(question);
         true
@@ -246,11 +267,21 @@ impl Shared {
         self.repaint();
     }
 
+    /// Loopt er een gewone dicteeropname die ook een vraagantwoord kan aanleveren?
+    pub fn dictating(&self) -> bool {
+        self.recording.load(Ordering::SeqCst)
+            && !self.chat_recording.load(Ordering::SeqCst)
+            && !self.agent_recording.load(Ordering::SeqCst)
+    }
+
     /// Moet het dicteren de microfoon nu negeren? Tijdens een stem uit de speakers (met wat nagalm),
-    /// en zolang de AI op een antwoord wacht (dat luistert met een eigen opname).
+    /// en zolang een aparte antwoordopname luistert. Een lopende dicteeropname levert haar antwoord
+    /// zelf aan en wordt daarom niet door het vraagslot gedempt.
     pub fn mic_muted(&self, cfg: &Config) -> bool {
         let echo = || self.voice_ended.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_millis(300));
-        self.question.lock().unwrap().is_some() || (cfg.mute_while_talking && (self.voice_on.load(Ordering::SeqCst) || echo()))
+        let dictation_barge_in = self.dictating() && cfg.dictation_barge_in;
+        (self.question.lock().unwrap().is_some() && !self.dictating())
+            || (cfg.mute_while_talking && !dictation_barge_in && (self.voice_on.load(Ordering::SeqCst) || echo()))
     }
 
     /// Ben je midden in een zin? Dan wacht de AI met praten.
@@ -267,11 +298,63 @@ impl Shared {
         self.chat_running.load(Ordering::SeqCst) || self.chat_jobs.lock().unwrap().is_active()
     }
 
+    fn mark_stop_probe(&self, session: u64, epoch: u64, text: &str, spoken_end: Instant, new_epoch: u64, continue_session: bool) {
+        let marker = StopProbeMarker { session, epoch, text: talk::plain(text), spoken_end, new_epoch, continue_session };
+        let mut markers = self.stop_probes.lock().unwrap();
+        if let Some(existing) = markers.iter_mut().find(|m| m.session == session && m.epoch == epoch && m.text == marker.text) {
+            // Een late dubbele transcriptie mag een nieuwere stopmarkering niet terugdraaien.
+            if marker.spoken_end >= existing.spoken_end {
+                *existing = marker;
+            }
+        } else {
+            markers.push_back(marker);
+            while markers.len() > 16 {
+                markers.pop_front();
+            }
+        }
+    }
+
+    fn duplicate_stop_probe(&self, session: u64, epoch: u64, text: &str, spoken_end: Instant) -> bool {
+        let text = talk::plain(text);
+        self.stop_probes.lock().unwrap().iter().any(|m| {
+            m.session == session && m.epoch == epoch && m.text == text && m.spoken_end == spoken_end
+        })
+    }
+
+    fn stop_probe_superseded(&self, session: u64, epoch: u64, spoken_end: Instant) -> bool {
+        self.stop_probes.lock().unwrap().iter().any(|m| m.session == session && m.epoch == epoch && m.spoken_end >= spoken_end)
+    }
+
+    fn continuation_for(&self, session: u64, epoch: u64) -> Option<StopProbeMarker> {
+        self.stop_probes.lock().unwrap().iter()
+            .filter(|m| m.session == session && m.epoch == epoch && m.continue_session)
+            .max_by_key(|m| m.new_epoch)
+            .cloned()
+    }
+
+    fn reset_chat_context(&self) {
+        *self.chat_speech_context.lock().unwrap() = None;
+        self.chat_status.lock().unwrap().clear();
+    }
+
+    fn clear_chat_in_dir(&self, dir: &std::path::Path) -> Result<(), String> {
+        let result = chat::clear_in_dir(&self.chat, dir);
+        if result.is_ok() {
+            self.reset_chat_context();
+        }
+        result
+    }
+
+    /// Wis chatgeheugen, lokale chatbestanden en tijdelijke gesprekscontext.
+    pub fn clear_chat(&self) -> Result<(), String> {
+        self.clear_chat_in_dir(&config::app_dir())
+    }
+
     /// Begin (Some) of einde (None) van iets dat de AI uitvoert.
     pub fn set_job(&self, title: Option<&str>) {
         let old = std::mem::replace(
             &mut *self.job.lock().unwrap(),
-            title.map(|t| JobInfo { title: talk::short(t, 120), now: String::new(), step: None, since: Instant::now() }),
+            title.map(|t| JobInfo { title: talk::short(t, 120), now: String::new(), plan: String::new(), step: None, since: Instant::now() }),
         );
         if title.is_none() {
             *self.finished.lock().unwrap() = Some((Instant::now(), old.map(|j| j.now).unwrap_or_default()));
@@ -307,7 +390,15 @@ impl Shared {
                 Some((n, max)) => format!("step {n} of max {max} · {time}"),
                 None => time,
             };
-            return Status { detail, ..status(State::Busy, &head, if j.now.is_empty() { j.title } else { j.now }) };
+            let mut body = if j.now.is_empty() { j.title } else { j.now };
+            if !j.plan.is_empty() {
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                body.push_str("Plan:\n");
+                body.push_str(&j.plan);
+            }
+            return Status { detail, ..status(State::Busy, &head, body) };
         }
         if self.pending.load(Ordering::SeqCst) > 0 {
             return status(State::Thinking, "Working out what you said…", String::new());
@@ -360,8 +451,29 @@ struct OutJob {
     kind: OutKind,
     /// Dicteertekst, een agent-taak of een chatbericht.
     capture: CaptureKind,
+    /// Zeer kort stukje tijdens AI-werk: alleen een exacte stopzin mag hier iets doen.
+    stop_only: bool,
+    /// Tijdens dit stukje was de aparte stop-probe actief.
+    stop_probe: bool,
     /// Wanneer je dit stuk begon en eindigde met praten.
     spoken: (Instant, Instant),
+    /// Betrouwbare spraakstart voor antwoordroutering; alleen Live per pause levert die.
+    answer_start: Option<Instant>,
+}
+
+struct ProbeJob {
+    cfg: Config,
+    session: u64,
+    epoch: u64,
+    capture: CaptureKind,
+    stop_only: bool,
+    answer_start: Option<Instant>,
+    spoken: (Instant, Instant),
+    samples: Vec<f32>,
+    spoken_end: Instant,
+    buffer_end: Option<usize>,
+    /// LivePause stuurt niet-stoptekst eenmalig door naar de normale worker.
+    forward: bool,
 }
 
 /// Praat je binnen deze tijd door na "write …", dan kan het bij dezelfde tekst horen.
@@ -369,6 +481,54 @@ const KEEP_WRITING: Duration = Duration::from_secs(4);
 const KEEP_SPEECH_CONTEXT: Duration = Duration::from_secs(300);
 
 const FRAME: usize = (SAMPLE_RATE as usize * 30) / 1000; // 30 ms
+const PROBE_PAUSE_MS: u32 = 700;
+
+struct StopProbeState {
+    seg: Vec<f32>,
+    voice_frames: usize,
+    silence_ms: u32,
+    last_voice: Instant,
+}
+
+impl StopProbeState {
+    fn new(now: Instant) -> Self {
+        Self { seg: Vec::new(), voice_frames: 0, silence_ms: 0, last_voice: now }
+    }
+
+    fn reset(&mut self) {
+        self.seg.clear();
+        self.voice_frames = 0;
+        self.silence_ms = 0;
+        self.last_voice = Instant::now();
+    }
+
+    fn push(&mut self, frame: &[f32], voice: bool, now: Instant) -> Option<(Vec<f32>, Instant)> {
+        self.seg.extend_from_slice(frame);
+        if voice {
+            self.voice_frames += 1;
+            self.last_voice = now;
+            self.silence_ms = 0;
+        } else {
+            self.silence_ms = self.silence_ms.saturating_add(30);
+        }
+        let sr = SAMPLE_RATE as usize;
+        if self.voice_frames == 0 && self.seg.len() > sr / 2 {
+            let keep = self.seg.len() - sr * 3 / 10;
+            self.seg.drain(..keep);
+        }
+        if self.voice_frames >= 2 && self.silence_ms >= PROBE_PAUSE_MS {
+            let samples = std::mem::take(&mut self.seg);
+            let spoken_end = self.last_voice;
+            self.voice_frames = 0;
+            self.silence_ms = 0;
+            return Some((samples, spoken_end));
+        }
+        if self.seg.len() > sr * 15 {
+            self.reset();
+        }
+        None
+    }
+}
 
 struct Session {
     id: u64,
@@ -378,7 +538,10 @@ struct Session {
     rec: Recorder,
     mode: Mode,
     frame_buf: Vec<f32>,
+    /// Batch-audio blijft append-only, zodat absolute probe-grenzen geldig blijven.
     all: Vec<f32>,
+    all_floor: usize,
+    all_gaps: Vec<(usize, usize)>,
     seg: Vec<f32>,
     seg_voice_frames: usize,
     /// Begin van de spraak in dit stuk.
@@ -390,11 +553,42 @@ struct Session {
     meter_drawn: Instant,
     rt_tx: Option<Sender<RtAudio>>,
     rt_buf: Vec<f32>,
+    /// Aparte korte segmenten voor snelle stopherkenning tijdens AI-werk.
+    probe: StopProbeState,
+    probe_used: bool,
+    /// Headset-barge-in: alleen audio tijdens de AI-stem wordt bij onderbreking weggegooid.
+    was_speaking: bool,
+    speech_all_len: usize,
+    barge_in: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SegmentMeta {
+    session: u64,
+    epoch: u64,
+    capture: CaptureKind,
+    seg_start: Instant,
+    last_voice: Instant,
+    probe_used: bool,
+}
+
+impl SegmentMeta {
+    fn new(s: &Session) -> Self {
+        Self {
+            session: s.id,
+            epoch: s.epoch.load(Ordering::SeqCst),
+            capture: s.capture,
+            seg_start: s.seg_start,
+            last_voice: s.last_voice,
+            probe_used: s.probe_used,
+        }
+    }
 }
 
 pub fn start(shared: Arc<Shared>) -> Sender<Cmd> {
     let (tx, rx) = unbounded::<Cmd>();
     let (out_tx, out_rx) = unbounded::<OutJob>();
+    let (live_tx, live_rx) = unbounded::<ProbeJob>();
     let speech_tx = speech::start(shared.clone());
     let _ = shared.speech.set(speech_tx.clone());
     {
@@ -404,7 +598,13 @@ pub fn start(shared: Arc<Shared>) -> Sender<Cmd> {
     {
         let sh = shared.clone();
         let cmd_tx = tx.clone();
-        std::thread::spawn(move || engine_thread(sh, rx, cmd_tx, out_tx, speech_tx));
+        let out_tx = out_tx.clone();
+        std::thread::spawn(move || live_probe_worker(sh, live_rx, cmd_tx, out_tx));
+    }
+    {
+        let sh = shared.clone();
+        let cmd_tx = tx.clone();
+        std::thread::spawn(move || engine_thread(sh, rx, cmd_tx, out_tx, speech_tx, live_tx));
     }
     tx
 }
@@ -416,6 +616,56 @@ fn refresh_session_epoch(session: &mut Option<Session>) {
     if let Some(s) = session.as_mut() {
         s.epoch.store(epoch, Ordering::SeqCst);
     }
+}
+
+/// Geeft de hoorbare bereiken van de append-only Batch-buffer. De floor schuift alleen
+/// op en gaps veranderen nooit van positie, ook niet terwijl andere probes nog lopen.
+fn batch_ranges(len: usize, floor: usize, gaps: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut pos = floor.min(len);
+    for &(start, end) in gaps {
+        let start = start.max(pos).min(len);
+        let end = end.max(start).min(len);
+        if pos < start {
+            ranges.push((pos, start));
+        }
+        pos = pos.max(end);
+        if pos == len {
+            break;
+        }
+    }
+    if pos < len {
+        ranges.push((pos, len));
+    }
+    ranges
+}
+
+fn batch_audio(samples: &[f32], floor: usize, gaps: &[(usize, usize)]) -> Vec<f32> {
+    let ranges = batch_ranges(samples.len(), floor, gaps);
+    let capacity = ranges.iter().map(|(start, end)| end - start).sum();
+    let mut audible = Vec::with_capacity(capacity);
+    for (start, end) in ranges {
+        audible.extend_from_slice(&samples[start..end]);
+    }
+    audible
+}
+
+fn should_transcribe_batch(had_voice: bool, samples: &[f32]) -> bool {
+    had_voice && !samples.is_empty()
+}
+
+fn advance_batch_floor(floor: &mut usize, len: usize, buffer_end: Option<usize>) {
+    *floor = (*floor).max(buffer_end.unwrap_or(len).min(len));
+}
+
+fn discard_probe_prefix(s: &mut Session, buffer_end: Option<usize>) {
+    if s.mode == Mode::Batch {
+        advance_batch_floor(&mut s.all_floor, s.all.len(), buffer_end);
+        s.had_voice = !batch_ranges(s.all.len(), s.all_floor, &s.all_gaps).is_empty();
+    }
+    // LivePause heeft het stopsegment al afgegeven; Realtime en LivePause
+    // behouden hun huidige vervolg-audio. Alleen de oude probe-state wordt gereset.
+    s.probe.reset();
 }
 
 fn protect_recording(shared: &Shared, session: &Option<Session>, expected: CaptureKind) -> bool {
@@ -438,9 +688,11 @@ fn refresh_epoch_after_stop(
     cfg: &Config,
     session: &mut Option<Session>,
     out_tx: &Sender<OutJob>,
+    cmd_tx: &Sender<Cmd>,
+    live_tx: &Sender<ProbeJob>,
 ) {
     if session.as_ref().is_some_and(|s| s.capture == CaptureKind::Chat) {
-        stop_session(shared, cfg, session.take(), out_tx, false);
+        stop_session(shared, cfg, session.take(), out_tx, cmd_tx, live_tx, false);
     } else {
         refresh_session_epoch(session);
     }
@@ -452,6 +704,7 @@ fn engine_thread(
     cmd_tx: Sender<Cmd>,
     out_tx: Sender<OutJob>,
     speech_tx: Sender<SpeechCmd>,
+    live_tx: Sender<ProbeJob>,
 ) {
     let mut session: Option<Session> = None;
     let mut next_id = 1u64;
@@ -471,7 +724,7 @@ fn engine_thread(
                 if protect_recording(&shared, &session, CaptureKind::Dictate) {
                     // Een dicteer-hotkey mag een chatopname niet als chatbericht versturen.
                 } else if session.is_some() {
-                    stop_session(&shared, &cfg, session.take(), &out_tx, true);
+                    stop_session(&shared, &cfg, session.take(), &out_tx, &cmd_tx, &live_tx, true);
                 } else {
                     session = begin(&shared, &cfg, &mut next_id, &out_tx, &cmd_tx, CaptureKind::Dictate);
                 }
@@ -483,11 +736,11 @@ fn engine_thread(
                     if pressed && session.is_none() {
                         session = begin(&shared, &cfg, &mut next_id, &out_tx, &cmd_tx, CaptureKind::Dictate);
                     } else if !pressed && session.is_some() {
-                        stop_session(&shared, &cfg, session.take(), &out_tx, true);
+                        stop_session(&shared, &cfg, session.take(), &out_tx, &cmd_tx, &live_tx, true);
                     }
                 } else if pressed {
                     if session.is_some() {
-                        stop_session(&shared, &cfg, session.take(), &out_tx, true);
+                        stop_session(&shared, &cfg, session.take(), &out_tx, &cmd_tx, &live_tx, true);
                     } else {
                         session = begin(&shared, &cfg, &mut next_id, &out_tx, &cmd_tx, CaptureKind::Dictate);
                     }
@@ -495,14 +748,14 @@ fn engine_thread(
             }
             Some(Cmd::Cancel) => {
                 if session.is_some() {
-                    stop_session(&shared, &cfg, session.take(), &out_tx, false);
+                    stop_session(&shared, &cfg, session.take(), &out_tx, &cmd_tx, &live_tx, false);
                     shared.log("Recording cancelled".into());
                 }
             }
             Some(Cmd::CancelSession(id)) => {
                 if session.as_ref().is_some_and(|s| s.id == id) {
                     if let Some(s) = session.take() {
-                        stop_session(&shared, &cfg, Some(s), &out_tx, false);
+                        stop_session(&shared, &cfg, Some(s), &out_tx, &cmd_tx, &live_tx, false);
                         shared.log("Recording cancelled".into());
                     }
                 } else {
@@ -564,11 +817,11 @@ fn engine_thread(
                     if pressed && session.is_none() {
                         session = begin(&shared, &cfg, &mut next_id, &out_tx, &cmd_tx, CaptureKind::Agent);
                     } else if !pressed && session.is_some() {
-                        stop_session(&shared, &cfg, session.take(), &out_tx, true);
+                        stop_session(&shared, &cfg, session.take(), &out_tx, &cmd_tx, &live_tx, true);
                     }
                 } else if pressed {
                     if session.is_some() {
-                        stop_session(&shared, &cfg, session.take(), &out_tx, true);
+                        stop_session(&shared, &cfg, session.take(), &out_tx, &cmd_tx, &live_tx, true);
                     } else {
                         session = begin(&shared, &cfg, &mut next_id, &out_tx, &cmd_tx, CaptureKind::Agent);
                     }
@@ -584,7 +837,7 @@ fn engine_thread(
             }
             Some(Cmd::ChatVoice) => {
                 if session.as_ref().is_some_and(|s| s.capture == CaptureKind::Chat) {
-                    stop_session(&shared, &cfg, session.take(), &out_tx, true);
+                    stop_session(&shared, &cfg, session.take(), &out_tx, &cmd_tx, &live_tx, true);
                 } else if session.is_some() {
                     shared.log("Stop the current recording before starting a chat message".into());
                 } else {
@@ -595,10 +848,10 @@ fn engine_thread(
                 let text = text.trim().to_string();
                 if text.is_empty() {
                     // Lege berichten niet naar de AI sturen.
-                } else if talk::is_stop(&text) {
+                } else if talk::is_stop_with_config(&text, &cfg) {
                     // Ook tijdens een netwerkverzoek moet stop meteen gelden, niet pas na de wachtrij.
                     talk::stop_all(&shared);
-                    refresh_epoch_after_stop(&shared, &cfg, &mut session, &out_tx);
+                    refresh_epoch_after_stop(&shared, &cfg, &mut session, &out_tx, &cmd_tx, &live_tx);
                 } else if shared.answer_question(QuestionOwner::Chat, text.clone()) {
                     // Alleen een chat-vraag krijgt dit als antwoord; een agentvraag blijft onaangeroerd.
                 } else {
@@ -616,9 +869,30 @@ fn engine_thread(
             }
             Some(Cmd::StopAgent) => {
                 talk::stop_all(&shared);
-                refresh_epoch_after_stop(&shared, &cfg, &mut session, &out_tx);
+                refresh_epoch_after_stop(&shared, &cfg, &mut session, &out_tx, &cmd_tx, &live_tx);
             }
             Some(Cmd::RefreshEpoch) => refresh_session_epoch(&mut session),
+            Some(Cmd::StopProbe { session: probe_session, epoch, text, spoken_end, buffer_end }) => {
+                if let Some(piece) = probe_stop_piece_at(&shared, &cfg, probe_session, epoch, &text, spoken_end) {
+                    let stop_recording = stop_recording_piece(&piece, &cfg);
+                    // Eerst de stem, taken en wachtrijen stoppen; pas daarna de opname-admin.
+                    talk::stop_all(&shared);
+                    let new_epoch = agent::accept_direct_action();
+                    let own_session = session.as_ref().is_some_and(|s| s.id == probe_session);
+                    shared.mark_stop_probe(probe_session, epoch, &text, spoken_end, new_epoch, own_session && !stop_recording);
+                    if own_session && !stop_recording {
+                        if let Some(s) = session.as_mut() {
+                            discard_probe_prefix(s, buffer_end);
+                        }
+                    }
+                    if stop_recording && own_session {
+                        stop_session(&shared, &cfg, session.take(), &out_tx, &cmd_tx, &live_tx, false);
+                    } else if let Some(s) = session.as_mut() {
+                        // Een late stop blijft globaal geldig, maar annuleert geen nieuwere opname.
+                        s.epoch.store(new_epoch, Ordering::SeqCst);
+                    }
+                }
+            }
             Some(Cmd::Answer(a)) => {
                 shared.answer_current(a);
             }
@@ -630,10 +904,10 @@ fn engine_thread(
 
         // Audio verwerken
         if let Some(s) = session.as_mut() {
-            let auto_stop = process_audio(&shared, &cfg, s, &out_tx);
+            let auto_stop = process_audio(&shared, &cfg, s, &out_tx, &cmd_tx, &live_tx);
             if auto_stop {
                 shared.log("Stopped after silence".into());
-                stop_session(&shared, &cfg, session.take(), &out_tx, true);
+                stop_session(&shared, &cfg, session.take(), &out_tx, &cmd_tx, &live_tx, true);
             }
         }
     }
@@ -704,7 +978,15 @@ fn begin(
                 arx,
                 |text| {
                     let now = Instant::now();
-                    let _ = otx.send(OutJob { session: id, epoch: rt_epoch.load(Ordering::SeqCst), kind: OutKind::Text(text), capture, spoken: (now, now) });
+                    let epoch = rt_epoch.load(Ordering::SeqCst);
+                    let stop_probe = capture == CaptureKind::Dictate && stop_probe_active(&sh);
+                    if stop_probe {
+                        let cfg = sh.cfg.read().unwrap().clone();
+                        if probe_stop_piece(&sh, &cfg, id, epoch, &text, now).is_some() {
+                            let _ = ctx.send(Cmd::StopProbe { session: id, epoch, text: text.clone(), spoken_end: now, buffer_end: None });
+                        }
+                    }
+                    let _ = otx.send(OutJob { session: id, epoch, kind: OutKind::Text(text), capture, stop_only: false, stop_probe, answer_start: None, spoken: (now, now) });
                 },
                 |m| sh2.log(m),
             );
@@ -737,6 +1019,8 @@ fn begin(
         mode: cfg.mode,
         frame_buf: Vec::new(),
         all: Vec::new(),
+        all_floor: 0,
+        all_gaps: Vec::new(),
         seg: Vec::new(),
         seg_voice_frames: 0,
         seg_start: Instant::now(),
@@ -746,34 +1030,177 @@ fn begin(
         meter_drawn: Instant::now(),
         rt_tx,
         rt_buf: Vec::new(),
+        probe: StopProbeState::new(Instant::now()),
+        probe_used: false,
+        was_speaking: false,
+        speech_all_len: 0,
+        barge_in: false,
     })
 }
 
-fn send_wav(shared: &Shared, out_tx: &Sender<OutJob>, session: u64, epoch: u64, capture: CaptureKind, samples: &[f32], spoken: (Instant, Instant)) {
+fn send_wav(shared: &Shared, out_tx: &Sender<OutJob>, session: u64, epoch: u64, capture: CaptureKind, stop_only: bool, stop_probe: bool, answer_start: Option<Instant>, samples: &[f32], spoken: (Instant, Instant)) {
     shared.pending.fetch_add(1, Ordering::SeqCst);
-    let _ = out_tx.send(OutJob { session, epoch, kind: OutKind::Wav(audio::to_wav(samples)), capture, spoken });
+    let _ = out_tx.send(OutJob { session, epoch, kind: OutKind::Wav(audio::to_wav(samples)), capture, stop_only, stop_probe, answer_start, spoken });
     shared.repaint();
 }
 
+/// Tijdens AI-werk moet een dicteeropname open blijven: anders kan een stilte de enige
+/// microfoon sluiten waarmee je "stop task" kunt zeggen. Andere opnames behouden hun eigen gedrag.
+fn ai_keeps_dictation_open(capture: CaptureKind, ai_busy: bool, chat_busy: bool, asking: bool) -> bool {
+    capture == CaptureKind::Dictate && (ai_busy || chat_busy || asking)
+}
+
+fn stop_probe_active(shared: &Shared) -> bool {
+    shared.ai_busy()
+        || shared.chat_busy()
+        || shared.speaking()
+        || shared.question.lock().unwrap().is_some()
+        || shared.your_turn.load(Ordering::SeqCst)
+}
+
+fn auto_stop_after_silence(
+    capture: CaptureKind,
+    mode: Mode,
+    keep_open: bool,
+    cfg: &Config,
+    had_voice: bool,
+    last_voice: Instant,
+) -> bool {
+    let elapsed = last_voice.elapsed().as_secs_f32();
+    if capture == CaptureKind::Chat {
+        return cfg.chat_silence_s > 0.0 && had_voice && elapsed >= cfg.chat_silence_s;
+    }
+    mode != Mode::Batch && !keep_open && cfg.auto_stop_silence_s > 0.0 && had_voice && elapsed > cfg.auto_stop_silence_s
+}
+
+fn process_probe_job(shared: &Arc<Shared>, cmd_tx: &Sender<Cmd>, out_tx: &Sender<OutJob>, job: ProbeJob) {
+    let ProbeJob { cfg, session, epoch, capture, stop_only, answer_start, spoken, samples, spoken_end, buffer_end, forward } = job;
+    let result = api::transcribe(&cfg, audio::to_wav(&samples));
+    shared.pending.fetch_sub(1, Ordering::SeqCst);
+    match result {
+        Ok(text) => {
+            let is_stop = probe_phrase(&text, &cfg) && exact_stop_piece(&text, &cfg).is_some();
+            if is_stop {
+                if !shared.duplicate_stop_probe(session, epoch, &text, spoken_end) {
+                    let _ = cmd_tx.send(Cmd::StopProbe { session, epoch, text, spoken_end, buffer_end });
+                }
+            } else if forward && !text.trim().is_empty() {
+                let _ = out_tx.send(OutJob {
+                    session,
+                    epoch,
+                    kind: OutKind::Text(text),
+                    capture,
+                    stop_only,
+                    stop_probe: true,
+                    answer_start,
+                    spoken,
+                });
+                shared.repaint();
+            }
+        }
+        Err(e) => shared.log(format!("Stop probe transcription failed: {e}")),
+    }
+}
+
+/// LivePause blijft op volgorde; Batch-probes mogen parallel draaien omdat alleen stops terugkomen.
+fn live_probe_worker(shared: Arc<Shared>, rx: Receiver<ProbeJob>, cmd_tx: Sender<Cmd>, out_tx: Sender<OutJob>) {
+    for job in rx {
+        process_probe_job(&shared, &cmd_tx, &out_tx, job);
+    }
+}
+
+fn spawn_stop_probe(shared: &Arc<Shared>, cmd_tx: &Sender<Cmd>, out_tx: &Sender<OutJob>, live_tx: &Sender<ProbeJob>, job: ProbeJob) {
+    shared.pending.fetch_add(1, Ordering::SeqCst);
+    if job.forward {
+        if live_tx.send(job).is_err() {
+            shared.pending.fetch_sub(1, Ordering::SeqCst);
+        }
+        return;
+    }
+    let shared = shared.clone();
+    let cmd_tx = cmd_tx.clone();
+    let out_tx = out_tx.clone();
+    std::thread::spawn(move || process_probe_job(&shared, &cmd_tx, &out_tx, job));
+}
+
+fn send_live_segment(
+    shared: &Arc<Shared>,
+    cmd_tx: &Sender<Cmd>,
+    out_tx: &Sender<OutJob>,
+    live_tx: &Sender<ProbeJob>,
+    cfg: &Config,
+    meta: SegmentMeta,
+    samples: Vec<f32>,
+    stop_only: bool,
+) {
+    // Zodra een opname de probe gebruikt heeft, blijven alle volgende stukjes op dit
+    // sequentiële pad. Anders kan een later direct stuk een eerdere probe-transcriptie inhalen.
+    if meta.probe_used && meta.capture == CaptureKind::Dictate {
+        spawn_stop_probe(
+            shared,
+            cmd_tx,
+            out_tx,
+            live_tx,
+            ProbeJob {
+                cfg: cfg.clone(),
+                session: meta.session,
+                epoch: meta.epoch,
+                capture: meta.capture,
+                stop_only,
+                answer_start: Some(meta.seg_start),
+                spoken: (meta.seg_start, meta.last_voice),
+                samples,
+                spoken_end: meta.last_voice,
+                buffer_end: None,
+                forward: true,
+            },
+        );
+    } else {
+        send_wav(shared, out_tx, meta.session, meta.epoch, meta.capture, stop_only, meta.probe_used, Some(meta.seg_start), &samples, (meta.seg_start, meta.last_voice));
+    }
+}
+
 /// Geeft true terug als er automatisch gestopt moet worden.
-fn process_audio(shared: &Shared, cfg: &Config, s: &mut Session, out_tx: &Sender<OutJob>) -> bool {
+fn process_audio(shared: &Arc<Shared>, cfg: &Config, s: &mut Session, out_tx: &Sender<OutJob>, cmd_tx: &Sender<Cmd>, live_tx: &Sender<ProbeJob>) -> bool {
     let new = s.rec.drain();
     if new.is_empty() {
         return false;
     }
     s.frame_buf.extend_from_slice(&new);
+    let speaking = shared.speaking();
+    if s.capture == CaptureKind::Dictate && speaking && !s.was_speaking {
+        s.speech_all_len = s.all.len();
+    }
+    if !speaking {
+        s.barge_in = false;
+    }
+    s.was_speaking = speaking;
     // De AI praat of wacht op een antwoord: niet meeluisteren, anders typt hij zijn eigen woorden
     // (of voert hij ze als commando uit).
     let muted = shared.mic_muted(cfg);
     if muted {
         s.last_voice = Instant::now();
         if s.mode == Mode::Batch {
+            s.probe.reset();
             s.frame_buf.clear();
             shared.level.store(0f32.to_bits(), Ordering::Relaxed);
             return false;
         }
         s.frame_buf.fill(0.0);
     }
+    let probe_enabled = s.capture == CaptureKind::Dictate && !muted && (speaking || stop_probe_active(shared));
+    if probe_enabled {
+        s.probe_used = true;
+    } else {
+        s.probe.reset();
+    }
+    let pause_ms = if probe_enabled { cfg.pause_ms.min(PROBE_PAUSE_MS) } else { cfg.pause_ms };
+    let keep_open = ai_keeps_dictation_open(
+        s.capture,
+        shared.ai_busy(),
+        shared.chat_busy(),
+        shared.question.lock().unwrap().is_some() || shared.your_turn.load(Ordering::SeqCst),
+    );
     let mut peak = 0.0f32;
     let mut pos = 0;
     while s.frame_buf.len() - pos >= FRAME {
@@ -782,6 +1209,25 @@ fn process_audio(shared: &Shared, cfg: &Config, s: &mut Session, out_tx: &Sender
         let r = audio::rms(frame);
         peak = peak.max(r);
         let voice = r > cfg.vad_threshold;
+        if voice && speaking && s.capture == CaptureKind::Dictate && cfg.dictation_barge_in && !s.barge_in {
+            // Headset: jouw stem onderbreekt de AI meteen. Audio van vóór die
+            // onderbreking wordt weggegooid; het stopwoord daarna blijft bewaard.
+            s.barge_in = true;
+            if let Some(tx) = shared.speech.get() {
+                let _ = tx.send(SpeechCmd::Stop);
+            }
+            let keep = s.speech_all_len.min(s.all.len());
+            if keep < s.all.len() {
+                // Markeer het AI-geluid als gap in plaats van de buffer in te korten;
+                // absolute buffer_end-waarden van lopende probes blijven daardoor geldig.
+                s.all_gaps.push((keep, s.all.len()));
+            }
+            s.seg.clear();
+            s.seg_voice_frames = 0;
+            s.rt_buf.clear();
+            s.probe.reset();
+            s.silence_ms = 0;
+        }
         if voice {
             s.had_voice = true;
             s.last_voice = Instant::now();
@@ -812,12 +1258,14 @@ fn process_audio(shared: &Shared, cfg: &Config, s: &mut Session, out_tx: &Sender
                     // Alleen stilte: bewaar de laatste 0,3 s als aanloop
                     let keep = s.seg.len() - sr * 3 / 10;
                     s.seg.drain(..keep);
-                } else if s.silence_ms >= cfg.pause_ms && s.seg_voice_frames > 0 {
-                    // Pauze na spraak: het stuk is af. Hele korte stukjes (< 3 frames) zijn
-                    // waarschijnlijk ruis; die gooien we weg in plaats van ze eindeloos te bewaren.
+                } else if s.silence_ms >= pause_ms && s.seg_voice_frames > 0 {
+                    // Pauze na spraak: het stuk is af. Buiten AI-werk gooien we zeer korte
+                    // stukjes als ruis weg; tijdens AI-werk mag alleen een exacte stopzin door.
                     let seg = std::mem::take(&mut s.seg);
-                    if s.seg_voice_frames >= 3 {
-                        send_wav(shared, out_tx, s.id, s.epoch.load(Ordering::SeqCst), s.capture, &seg, (s.seg_start, s.last_voice));
+                    let frames = s.seg_voice_frames;
+                    let stop_only = keep_open && frames < 3;
+                    if frames >= 3 || (stop_only && frames > 0) {
+                        send_live_segment(shared, cmd_tx, out_tx, live_tx, cfg, SegmentMeta::new(s), seg, stop_only);
                     } else {
                         shared.log("Short utterance dropped (too quiet or too short)".into());
                     }
@@ -825,8 +1273,10 @@ fn process_audio(shared: &Shared, cfg: &Config, s: &mut Session, out_tx: &Sender
                 } else if s.seg.len() > sr * 28 && !voice {
                     // Te lang stuk: alleen op een stilteframe afkappen, nooit midden in een woord.
                     let seg = std::mem::take(&mut s.seg);
-                    if s.seg_voice_frames >= 3 {
-                        send_wav(shared, out_tx, s.id, s.epoch.load(Ordering::SeqCst), s.capture, &seg, (s.seg_start, s.last_voice));
+                    let frames = s.seg_voice_frames;
+                    let stop_only = keep_open && frames < 3;
+                    if frames >= 3 || (stop_only && frames > 0) {
+                        send_live_segment(shared, cmd_tx, out_tx, live_tx, cfg, SegmentMeta::new(s), seg, stop_only);
                     }
                     s.seg_voice_frames = 0;
                 }
@@ -841,6 +1291,29 @@ fn process_audio(shared: &Shared, cfg: &Config, s: &mut Session, out_tx: &Sender
                 }
             }
         }
+        if probe_enabled && s.mode == Mode::Batch {
+            if let Some((samples, spoken_end)) = s.probe.push(frame, voice, Instant::now()) {
+                spawn_stop_probe(
+                    shared,
+                    cmd_tx,
+                    out_tx,
+                    live_tx,
+                    ProbeJob {
+                        cfg: cfg.clone(),
+                        session: s.id,
+                        epoch: s.epoch.load(Ordering::SeqCst),
+                        capture: s.capture,
+                        stop_only: false,
+                        answer_start: None,
+                        spoken: (s.seg_start, s.last_voice),
+                        samples,
+                        spoken_end,
+                        buffer_end: Some(s.all.len()),
+                        forward: false,
+                    },
+                );
+            }
+        }
     }
     s.frame_buf.drain(..pos);
     shared.level.store(peak.to_bits(), Ordering::Relaxed);
@@ -850,12 +1323,19 @@ fn process_audio(shared: &Shared, cfg: &Config, s: &mut Session, out_tx: &Sender
         shared.repaint();
     }
     // Alleen in de live-standen automatisch stoppen: bij "after recording" is pauzeren juist de bedoeling.
-    s.mode != Mode::Batch
-        && cfg.auto_stop_silence_s > 0.0 && s.had_voice && s.last_voice.elapsed().as_secs_f32() > cfg.auto_stop_silence_s
+    // Tijdens AI-werk schuift de stilte-timer mee, zodat de opname niet vlak voor een stopwoord sluit.
+    if keep_open {
+        s.last_voice = Instant::now();
+    }
+    auto_stop_after_silence(s.capture, s.mode, keep_open, cfg, s.had_voice, s.last_voice)
 }
 
-fn stop_session(shared: &Shared, cfg: &Config, s: Option<Session>, out_tx: &Sender<OutJob>, keep: bool) {
+fn stop_session(shared: &Arc<Shared>, cfg: &Config, s: Option<Session>, out_tx: &Sender<OutJob>, cmd_tx: &Sender<Cmd>, live_tx: &Sender<ProbeJob>, keep: bool) {
     let Some(mut s) = s else { return };
+    let probe_enabled = s.capture == CaptureKind::Dictate && !shared.mic_muted(cfg) && (shared.speaking() || stop_probe_active(shared));
+    if probe_enabled {
+        s.probe_used = true;
+    }
     // Laatste stukje audio ophalen
     std::thread::sleep(Duration::from_millis(60));
     let rest = s.rec.drain();
@@ -870,6 +1350,7 @@ fn stop_session(shared: &Shared, cfg: &Config, s: Option<Session>, out_tx: &Send
             s.last_voice = Instant::now();
         }
     }
+    let meta = SegmentMeta::new(&s);
     drop(s.rec);
     shared.recording.store(false, Ordering::SeqCst);
     shared.chat_recording.store(false, Ordering::SeqCst);
@@ -886,20 +1367,30 @@ fn stop_session(shared: &Shared, cfg: &Config, s: Option<Session>, out_tx: &Send
         shared.repaint();
         return;
     }
+    let keep_open = ai_keeps_dictation_open(
+        s.capture,
+        shared.ai_busy(),
+        shared.chat_busy(),
+        shared.question.lock().unwrap().is_some() || shared.your_turn.load(Ordering::SeqCst),
+    );
     match s.mode {
         Mode::Batch => {
             s.all.extend_from_slice(&tail);
-            if s.had_voice {
-                shared.log(format!("Transcribing ({:.1} s of audio)…", s.all.len() as f32 / SAMPLE_RATE as f32));
-                send_wav(shared, out_tx, s.id, s.epoch.load(Ordering::SeqCst), s.capture, &s.all, (s.seg_start, s.last_voice));
+            let samples = batch_audio(&s.all, s.all_floor, &s.all_gaps);
+            if should_transcribe_batch(s.had_voice, &samples) {
+                shared.log(format!("Transcribing ({:.1} s of audio)…", samples.len() as f32 / SAMPLE_RATE as f32));
+                send_wav(shared, out_tx, s.id, s.epoch.load(Ordering::SeqCst), s.capture, false, s.probe_used, None, &samples, (s.seg_start, s.last_voice));
             } else {
                 shared.log("No speech heard (is the microphone on? See also the threshold in Settings)".into());
             }
         }
         Mode::LivePause => {
             s.seg.extend_from_slice(&tail);
-            if s.seg_voice_frames >= 3 {
-                send_wav(shared, out_tx, s.id, s.epoch.load(Ordering::SeqCst), s.capture, &s.seg, (s.seg_start, s.last_voice));
+            let frames = s.seg_voice_frames;
+            let stop_only = keep_open && frames < 3;
+            if frames >= 3 || (stop_only && frames > 0) {
+                let samples = std::mem::take(&mut s.seg);
+                send_live_segment(shared, cmd_tx, out_tx, live_tx, cfg, meta, samples, stop_only);
             }
             shared.log("Recording stopped".into());
         }
@@ -921,12 +1412,88 @@ fn is_stop_piece(piece: &Piece) -> bool {
     matches!(piece, Piece::Stop) || matches!(piece, Piece::Agent(text) if talk::is_stop(text))
 }
 
-/// Een agentstap met vervolgstappen moet op dezelfde worker volgen; anders kunnen
-/// directe toetsen al worden uitgevoerd terwijl de agent nog bezig is.
-fn needs_agent_sequence(pieces: &[Piece]) -> bool {
-    pieces.len() > 1
-        && !pieces.iter().any(is_stop_piece)
-        && pieces.iter().any(|piece| matches!(piece, Piece::Agent(text) if !talk::is_stop(text)))
+/// Een exacte stopzin hoeft niet eerst door het intentmodel. Dit houdt een stop ook
+/// werkend als dat model traag is of geen bruikbaar antwoord geeft.
+fn exact_stop_piece(text: &str, cfg: &Config) -> Option<Piece> {
+    let tokens = commands::tokenize(text);
+    if commands::alternatives(&cfg.stop_word)
+        .iter()
+        .any(|words| words.len() == tokens.len() && commands::words_at(&tokens, 0, words))
+    {
+        return Some(Piece::Stop);
+    }
+    talk::is_stop(text).then(|| Piece::Agent(text.trim().to_string()))
+}
+
+fn probe_phrase(text: &str, cfg: &Config) -> bool {
+    let text = talk::plain(text);
+    config::STOP_AGENT.split(',').any(|phrase| talk::plain(phrase) == text)
+        || cfg.stop_word.split(',').any(|phrase| {
+            let phrase = talk::plain(phrase);
+            !phrase.is_empty() && phrase == text
+        })
+}
+
+fn probe_stop_piece(shared: &Shared, cfg: &Config, session: u64, epoch: u64, text: &str, spoken_end: Instant) -> Option<Piece> {
+    if !probe_phrase(text, cfg) {
+        return None;
+    }
+    let piece = exact_stop_piece(text, cfg)?;
+    (!shared.duplicate_stop_probe(session, epoch, text, spoken_end)).then_some(piece)
+}
+
+fn probe_stop_piece_at(shared: &Shared, cfg: &Config, session: u64, epoch: u64, text: &str, spoken_end: Instant) -> Option<Piece> {
+    if shared.stop_probe_superseded(session, epoch, spoken_end) {
+        return None;
+    }
+    probe_stop_piece(shared, cfg, session, epoch, text, spoken_end)
+}
+
+fn ignore_short_non_stop(stop_only: bool, has_exact_stop: bool) -> bool {
+    stop_only && !has_exact_stop
+}
+
+fn stop_bypass_needed(stop_only: bool, stale: bool, ai_active: bool) -> bool {
+    stop_only || stale || ai_active
+}
+
+fn route_dictated_answer(shared: &Shared, text: &str, answer_start: Option<Instant>) -> bool {
+    let question = shared.question.lock().unwrap().clone();
+    let Some(question) = question else {
+        return false;
+    };
+    if answer_start.is_some_and(|start| start < question.asked_at) {
+        // Deze spraak was al onderweg vóór de vraag; het is geen antwoord.
+        shared.log("Ignored dictation that started before the question".into());
+        return true;
+    }
+    if shared.answer_question_id(question.id, text.to_string()) {
+        shared.log("Dictated answer received (content omitted)".into());
+    } else {
+        shared.log("Ignored an answer for a question that is no longer active".into());
+    }
+    true
+}
+
+/// Reeksen en macro's met AI-werk horen op de taakworker. Een losse agenttaak of
+/// AI-klik wordt rechtstreeks asynchroon gestart, zodat statusvragen hun eigen pad houden.
+fn needs_agent_sequence(pieces: &[Piece], cfg: &Config) -> bool {
+    if pieces.iter().any(is_stop_piece) {
+        return false;
+    }
+    let ai_macro = pieces.iter().any(|piece| match piece {
+        Piece::Command(i) => cfg.commands.get(*i).is_some_and(|command| {
+            command.steps.iter().any(|step| matches!(step, config::Step::AiClick { .. }))
+        }),
+        _ => false,
+    });
+    let ai_sequence = pieces.len() > 1
+        && pieces.iter().any(|piece| match piece {
+            Piece::Agent(text) => !talk::is_stop(text),
+            Piece::AiClick(..) => true,
+            _ => false,
+        });
+    ai_sequence || ai_macro
 }
 
 /// Vóór een stop mogen alleen directe stappen vóór de eerste agentstap nog lopen.
@@ -950,10 +1517,7 @@ fn stop_recording_piece(piece: &Piece, cfg: &Config) -> bool {
     let Piece::Agent(text) = piece else {
         return false;
     };
-    let tokens = commands::tokenize(text);
-    commands::alternatives(&cfg.stop_word)
-        .iter()
-        .any(|words| words.len() == tokens.len() && commands::words_at(&tokens, 0, words))
+    talk::is_recording_stop(text, cfg)
 }
 
 fn stop_agent(shared: &Shared, cmd_tx: &Sender<Cmd>, session: u64, stop_recording: bool) {
@@ -969,11 +1533,11 @@ fn session_is_stale(last_session: u64, cancelled_session: Option<u64>, session: 
     session < last_session || cancelled_session == Some(session)
 }
 
-/// Na een gesproken "stop task" horen latere stukjes bij dezelfde opname weer
-/// bij een nieuwe directe actie, ook als ze vóór de engine-refresh zijn verstuurd.
-fn effective_epoch(session: u64, stamped: u64, continuing: Option<(u64, u64)>) -> u64 {
+/// Na een gesproken "stop task" horen alleen latere stukjes bij dezelfde opname
+/// bij een nieuwe directe actie; audio van vóór de stop blijft bij de oude, gestopte epoch.
+fn effective_epoch(session: u64, stamped: u64, spoken_end: Instant, continuing: Option<StopProbeMarker>) -> u64 {
     match continuing {
-        Some((continued_session, epoch)) if continued_session == session => stamped.max(epoch),
+        Some(marker) if marker.session == session && marker.continue_session && spoken_end > marker.spoken_end => stamped.max(marker.new_epoch),
         _ => stamped,
     }
 }
@@ -1027,19 +1591,11 @@ fn contextualize_chat(pieces: Vec<Piece>, previous: Option<&str>, enabled: bool)
 fn output_worker(shared: Arc<Shared>, rx: Receiver<OutJob>, cmd_tx: Sender<Cmd>) {
     let mut last_session = 0u64;
     let mut cancelled_session = None;
-    let mut continuing: Option<(u64, u64)> = None;
     // "commando"/"schrijf" aan het eind van het vorige stuk (zelfde opname) geldt voor het volgende stuk.
     let mut carry = Carry::None;
     // Tekst die net na het schrijfwoord getypt is, en wanneer je daarmee ophield
     let mut writing: Option<(Instant, String)> = None;
-    // Recente vorige dicteerbeurt, ook over opname-sessies heen, voor "hoe werkt dit?".
-    let mut previous_speech: Option<(Instant, String)> = None;
     for job in rx {
-        let epoch = effective_epoch(job.session, job.epoch, continuing);
-        if continuing.is_some_and(|(session, _)| session == job.session) {
-            continuing = Some((job.session, epoch));
-        }
-        agent::set_current_epoch(epoch);
         let cfg = shared.cfg.read().unwrap().clone();
         let text = match job.kind {
             OutKind::Text(t) => Some(t),
@@ -1060,20 +1616,69 @@ fn output_worker(shared: Arc<Shared>, rx: Receiver<OutJob>, cmd_tx: Sender<Cmd>)
         if text.trim().is_empty() {
             continue;
         }
-        if session_is_stale(last_session, cancelled_session, job.session) {
-            // Te late tekst van een eerdere of geannuleerde opname: niet meer typen
-            // en vooral niet de staat van de huidige opname resetten.
-            continue;
-        }
-        if job.session != last_session {
+        let mut epoch = effective_epoch(job.session, job.epoch, job.spoken.1, shared.continuation_for(job.session, job.epoch));
+        agent::set_current_epoch(epoch);
+        let stale = session_is_stale(last_session, cancelled_session, job.session);
+        if !stale && job.session != last_session {
             last_session = job.session;
-            continuing = None;
             shared.need_space.store(false, Ordering::SeqCst);
             carry = Carry::None;
             writing = None;
         }
+        if job.capture == CaptureKind::Dictate {
+            let question_active = shared.question.lock().unwrap().is_some();
+            let ai_active = shared.ai_busy() || shared.chat_busy() || question_active;
+            let exact_stop = if job.stop_probe || stop_bypass_needed(job.stop_only, stale, ai_active) {
+                exact_stop_piece(&text, &cfg)
+            } else {
+                None
+            };
+            let has_exact_stop = exact_stop.is_some();
+            if job.stop_probe {
+                let refreshed = effective_epoch(job.session, job.epoch, job.spoken.1, shared.continuation_for(job.session, job.epoch));
+                if refreshed != epoch {
+                    epoch = refreshed;
+                    agent::set_current_epoch(epoch);
+                }
+            }
+            if job.stop_probe && agent::epoch_is_stopped(epoch) {
+                let duplicate = shared.duplicate_stop_probe(job.session, epoch, &text, job.spoken.1)
+                    || shared.duplicate_stop_probe(job.session, job.epoch, &text, job.spoken.1)
+                    || shared.stop_probe_superseded(job.session, job.epoch, job.spoken.1);
+                if !has_exact_stop || duplicate {
+                    // Werk van vóór een snelle probe-stop mag later niet alsnog worden uitgevoerd.
+                    continue;
+                }
+            }
+            if let Some(piece) = exact_stop {
+                // Ook een late stoptranscriptie stopt globaal. CancelSession met dit oude
+                // id kan geen nieuwere opname annuleren; alleen de eigen staat wordt bewaard.
+                let stop_recording = stop_recording_piece(&piece, &cfg);
+                stop_agent(&shared, &cmd_tx, job.session, stop_recording);
+                let new_epoch = agent::accept_direct_action();
+                shared.mark_stop_probe(job.session, job.epoch, &text, job.spoken.1, new_epoch, !stop_recording && !stale);
+                if !stale && stop_recording {
+                    cancelled_session = Some(job.session);
+                    carry = Carry::None;
+                    writing = None;
+                }
+                continue;
+            }
+            if !question_active && ignore_short_non_stop(job.stop_only, has_exact_stop) {
+                shared.log("Short non-stop utterance ignored during AI work".into());
+                continue;
+            }
+        }
+        if stale {
+            // Te late gewone tekst van een eerdere of geannuleerde opname: niet meer typen
+            // en vooral niet de staat van de huidige opname resetten.
+            continue;
+        }
+        if job.capture == CaptureKind::Dictate && route_dictated_answer(&shared, &text, job.answer_start) {
+            continue;
+        }
         if job.capture == CaptureKind::Chat {
-            if talk::is_stop(&text) {
+            if talk::is_stop_with_config(&text, &cfg) {
                 talk::stop_all(&shared);
                 cancelled_session = Some(job.session);
                 continue;
@@ -1089,7 +1694,10 @@ fn output_worker(shared: Arc<Shared>, rx: Receiver<OutJob>, cmd_tx: Sender<Cmd>)
         }
         let conversation = cfg.command_detection == CommandDetection::Conversation;
         let before = writing.take().filter(|(end, _)| job.spoken.0.saturating_duration_since(*end) < KEEP_WRITING).map(|w| w.1);
-        let previous = take_speech_context(&mut previous_speech, Instant::now(), text.clone());
+        let previous = {
+            let mut context = shared.chat_speech_context.lock().unwrap();
+            take_speech_context(&mut context, Instant::now(), text.clone())
+        };
         let (pieces, next) = if matches!(cfg.command_detection, CommandDetection::Commands | CommandDetection::Conversation) {
             let mut ask = |q: &str| -> Option<String> {
                 shared.pending.fetch_add(1, Ordering::SeqCst);
@@ -1145,7 +1753,7 @@ fn output_worker(shared: Arc<Shared>, rx: Receiver<OutJob>, cmd_tx: Sender<Cmd>)
             Piece::Agent(_) | Piece::Chat(_) | Piece::Stop | Piece::Unknown(_) | Piece::Ignored(_) => true,
             _ => cfg.command_detection != CommandDetection::Commands && !matches!(p, Piece::AiClick(..)),
         };
-        if (shared.ai_busy() && !pieces.iter().all(now)) || needs_agent_sequence(&pieces) {
+        if (shared.ai_busy() && !pieces.iter().all(now)) || needs_agent_sequence(&pieces, &cfg) {
             let (stop, rest): (Vec<_>, Vec<_>) = pieces.into_iter().partition(|p| is_stop_piece(p));
             let label = if has_chat {
                 "Dictation steps (content omitted for chat privacy)".to_string()
@@ -1157,10 +1765,10 @@ fn output_worker(shared: Arc<Shared>, rx: Receiver<OutJob>, cmd_tx: Sender<Cmd>)
                 // stop_all leegt ook de zojuist aangemaakte rest-wachtrij.
                 let stop_recording = stop.iter().any(|p| stop_recording_piece(p, &cfg));
                 stop_agent(&shared, &cmd_tx, job.session, stop_recording);
+                let new_epoch = agent::accept_direct_action();
+                shared.mark_stop_probe(job.session, job.epoch, &text, job.spoken.1, new_epoch, !stop_recording);
                 if stop_recording {
                     cancelled_session = Some(job.session);
-                } else {
-                    continuing = Some((job.session, agent::accept_direct_action()));
                 }
             }
             continue;
@@ -1173,10 +1781,10 @@ fn output_worker(shared: Arc<Shared>, rx: Receiver<OutJob>, cmd_tx: Sender<Cmd>)
             before.truncate(direct_prefix_before_agent(&before));
             run_pieces(&shared, &cfg, before);
             stop_agent(&shared, &cmd_tx, job.session, stop_recording);
+            let new_epoch = agent::accept_direct_action();
+            shared.mark_stop_probe(job.session, job.epoch, &text, job.spoken.1, new_epoch, !stop_recording);
             if stop_recording {
                 cancelled_session = Some(job.session);
-            } else {
-                continuing = Some((job.session, agent::accept_direct_action()));
             }
             continue;
         }
@@ -1258,8 +1866,12 @@ pub fn run_pieces(shared: &Arc<Shared>, cfg: &Config, pieces: Vec<Piece>) {
                 let ((x, y), (button, double)) = (win::cursor_pos(), how.button());
                 input::click_at(x, y, button, double)
             }
+            Piece::AiClick(instr, how) if agent::in_queued_task() => {
+                talk::run_job(shared, Job::Click(instr, how));
+                Ok(())
+            }
             Piece::AiClick(instr, how) => {
-                talk::click(shared, cfg, &instr, how);
+                talk::submit_at(shared, Job::Click(instr, how), agent::current_epoch());
                 Ok(())
             }
             Piece::Unknown(what) => {
@@ -1326,7 +1938,7 @@ mod tests {
     #[test]
     fn question_answers_are_owner_scoped() {
         let shared = Shared::default();
-        let question = |owner| Question { id: 0, text: "Continue?".into(), yes_no: true, owner };
+        let question = |owner| Question { id: 0, text: "Continue?".into(), yes_no: true, owner, asked_at: Instant::now() };
         assert!(shared.set_question(question(QuestionOwner::Agent)));
         let id = shared.question.lock().unwrap().as_ref().unwrap().id;
         assert_ne!(id, 0);
@@ -1343,6 +1955,27 @@ mod tests {
     }
 
     #[test]
+    fn active_dictation_routes_answers_without_muting() {
+        let shared = Shared::default();
+        shared.recording.store(true, Ordering::SeqCst);
+        assert!(shared.dictating());
+        assert!(shared.set_question(Question { id: 0, text: "Continue?".into(), yes_no: true, owner: QuestionOwner::Agent, asked_at: Instant::now() }));
+        let asked_at = shared.question.lock().unwrap().as_ref().unwrap().asked_at;
+        let cfg = Config::default();
+        assert!(!shared.mic_muted(&cfg), "the question slot must not mute the dictation that supplies the answer");
+        assert!(route_dictated_answer(&shared, "without a timestamp", None));
+        assert_eq!(shared.take_answer(QuestionOwner::Agent).as_deref(), Some("without a timestamp"), "Batch and realtime keep their previous routing");
+        assert!(route_dictated_answer(&shared, "stale", Some(asked_at - Duration::from_millis(1))));
+        assert_eq!(shared.take_answer(QuestionOwner::Agent), None, "pre-question speech is not an answer");
+        assert!(route_dictated_answer(&shared, "yes", Some(asked_at)));
+        assert_eq!(shared.take_answer(QuestionOwner::Agent).as_deref(), Some("yes"));
+        shared.recording.store(false, Ordering::SeqCst);
+        assert!(shared.mic_muted(&cfg), "without dictation the question uses the separate answer microphone");
+        shared.clear_question(QuestionOwner::Agent);
+        assert!(!route_dictated_answer(&shared, "unused", None));
+    }
+
+    #[test]
     fn speech_context_crosses_sessions_but_expires() {
         let now = Instant::now();
         let mut slot = Some((now - Duration::from_secs(301), "too old".into()));
@@ -1352,6 +1985,38 @@ mod tests {
         slot = Some((now - Duration::from_secs(10), "previous command".into()));
         assert_eq!(take_speech_context(&mut slot, now, "follow-up".into()).as_deref(), Some("previous command"));
         assert_eq!(slot, Some((now, "follow-up".into())));
+    }
+
+    #[test]
+    fn clear_chat_resets_context_only_after_success() {
+        let dir = std::env::temp_dir().join(format!("speechcontrol-engine-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = Shared::default();
+        let cfg = Config { save_chat_history: false, ..Config::default() };
+        chat::add_user(&shared.chat, &cfg, "private conversation").unwrap();
+        *shared.chat_speech_context.lock().unwrap() = Some((Instant::now(), "private conversation".into()));
+        *shared.chat_status.lock().unwrap() = "private status".into();
+        std::fs::write(dir.join("chat.json"), "private conversation").unwrap();
+        std::fs::write(dir.join("chat.json.backup"), "private conversation").unwrap();
+
+        shared.clear_chat_in_dir(&dir).unwrap();
+
+        assert!(shared.chat.lock().unwrap().messages().is_empty());
+        assert!(shared.chat_speech_context.lock().unwrap().is_none());
+        assert!(shared.chat_status.lock().unwrap().is_empty());
+        assert!(!dir.join("chat.json").exists());
+        assert!(!dir.join("chat.json.backup").exists());
+
+        chat::add_user(&shared.chat, &cfg, "private conversation").unwrap();
+        *shared.chat_speech_context.lock().unwrap() = Some((Instant::now(), "private conversation".into()));
+        *shared.chat_status.lock().unwrap() = "private status".into();
+        std::fs::create_dir(dir.join("chat.json.blocked")).unwrap();
+        assert!(shared.clear_chat_in_dir(&dir).is_err());
+        assert_eq!(shared.chat.lock().unwrap().messages().len(), 1);
+        assert!(shared.chat_speech_context.lock().unwrap().is_some());
+        assert_eq!(shared.chat_status.lock().unwrap().as_str(), "private status");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1393,15 +2058,29 @@ mod tests {
 
     #[test]
     fn mixed_agent_steps_require_one_sequential_worker() {
+        let cfg = Config::default();
         assert!(needs_agent_sequence(&[
             Piece::Agent("open Discord".into()),
             Piece::Text("hello".into()),
             Piece::Chat("tell me a joke".into()),
-        ]));
-        assert!(!needs_agent_sequence(&[Piece::Agent("open Discord".into())]));
-        assert!(!needs_agent_sequence(&[Piece::Agent("open Discord".into()), Piece::Stop]));
-        assert!(!needs_agent_sequence(&[Piece::Chat("question".into()), Piece::Keys("enter".into())]));
-        assert!(!needs_agent_sequence(&[Piece::Agent("stop task".into()), Piece::Chat("question".into())]));
+        ], &cfg));
+        assert!(!needs_agent_sequence(&[Piece::Agent("open Discord".into())], &cfg), "a lone task keeps the direct Job::Task path");
+        assert!(!needs_agent_sequence(&[Piece::Agent("are you done?".into())], &cfg), "status questions must never become screen tasks");
+        assert!(!needs_agent_sequence(&[Piece::AiClick("the Send button".into(), How::Left)], &cfg), "a lone click is submitted asynchronously");
+        assert!(needs_agent_sequence(&[Piece::AiClick("the Send button".into(), How::Left), Piece::Text("done".into())], &cfg));
+        assert!(!needs_agent_sequence(&[Piece::Agent("open Discord".into()), Piece::Stop], &cfg));
+        assert!(!needs_agent_sequence(&[Piece::Chat("question".into()), Piece::Keys("enter".into())], &cfg));
+        assert!(!needs_agent_sequence(&[Piece::Agent("stop task".into()), Piece::Chat("question".into())], &cfg));
+        let mut macro_cfg = Config::default();
+        macro_cfg.commands.clear();
+        macro_cfg.commands.push(config::VoiceCommand {
+            enabled: true,
+            phrase: "custom AI macro".into(),
+            steps: vec![config::Step::AiClick { instruction: "the Send button".into(), button: config::MouseButton::Left, double: false }],
+        });
+        assert!(needs_agent_sequence(&[Piece::Command(0)], &macro_cfg));
+        macro_cfg.commands[0].steps = vec![config::Step::Keys { keys: "f11".into() }];
+        assert!(!needs_agent_sequence(&[Piece::Command(0)], &macro_cfg));
         assert_eq!(direct_prefix_before_agent(&[Piece::Agent("open".into()), Piece::Text("later".into())]), 0);
         assert_eq!(direct_prefix_before_agent(&[Piece::Text("first".into()), Piece::Agent("open".into())]), 1);
         assert_eq!(direct_prefix_before_agent(&[Piece::Text("only".into())]), 1);
@@ -1412,11 +2091,157 @@ mod tests {
         assert!(is_stop_piece(&Piece::Stop));
         assert!(is_stop_piece(&Piece::Agent("stop task".into())));
         assert!(is_stop_piece(&Piece::Agent("stop speech control".into())));
+        assert!(is_stop_piece(&Piece::Agent("stop speechcontrol".into())));
+        assert!(is_stop_piece(&Piece::Agent("stop chat".into())));
         assert!(!is_stop_piece(&Piece::Agent("open Spotify".into())));
         let cfg = Config::default();
         assert!(stop_recording_piece(&Piece::Stop, &cfg));
         assert!(!stop_recording_piece(&Piece::Agent("stop task".into()), &cfg));
         assert!(stop_recording_piece(&Piece::Agent("stop speech control".into()), &cfg));
+        let custom = Config { stop_word: "stop dictating".into(), ..Config::default() };
+        assert!(stop_recording_piece(&Piece::Agent("stop speech control".into()), &custom));
+        assert!(stop_recording_piece(&Piece::Agent("stop speechcontrol".into()), &custom));
+        assert!(stop_recording_piece(&Piece::Agent("stop dictating".into()), &custom));
+        assert!(!stop_recording_piece(&Piece::Agent("stop task".into()), &custom));
+        assert!(!stop_recording_piece(&Piece::Agent("stop chat".into()), &custom));
+        assert!(matches!(exact_stop_piece("stop speechcontrol", &custom), Some(Piece::Agent(_))));
+        assert!(matches!(exact_stop_piece("stop chat", &custom), Some(Piece::Agent(_))));
+    }
+
+    #[test]
+    fn stop_probe_segmentation_emits_after_a_short_pause() {
+        let voice = vec![0.02; FRAME];
+        let silence = vec![0.0; FRAME];
+        let now = Instant::now();
+        let mut probe = StopProbeState::new(now);
+        assert!(probe.push(&voice, true, now).is_none());
+        assert!(probe.push(&voice, true, now).is_none());
+        for _ in 0..23 {
+            assert!(probe.push(&silence, false, now).is_none());
+        }
+        let (samples, spoken_end) = probe.push(&silence, false, now).unwrap();
+        assert_eq!(samples.len(), 26 * FRAME);
+        assert_eq!(spoken_end, now);
+        assert_eq!(probe.voice_frames, 0);
+        assert_eq!(probe.silence_ms, 0);
+        assert!(probe.seg.is_empty());
+    }
+
+    #[test]
+    fn stop_probe_deduplicates_only_the_same_spoken_segment() {
+        let shared = Shared::default();
+        let cfg = Config::default();
+        let spoken_end = Instant::now();
+        let later = spoken_end + Duration::from_millis(10);
+        assert!(probe_stop_piece(&shared, &cfg, 4, 7, "Stop task.", spoken_end).is_some());
+        shared.mark_stop_probe(4, 7, "Stop task.", spoken_end, 8, true);
+        assert!(probe_stop_piece(&shared, &cfg, 4, 7, "stop task", spoken_end).is_none());
+        assert!(probe_stop_piece_at(&shared, &cfg, 4, 7, "stop task", later).is_some(), "a newly spoken stop must not be deduplicated");
+        assert!(probe_stop_piece(&shared, &cfg, 4, 8, "stop task", spoken_end).is_some());
+        assert!(probe_stop_piece(&shared, &cfg, 5, 7, "stop task", spoken_end).is_some());
+        assert!(probe_stop_piece(&shared, &cfg, 4, 7, "hello", spoken_end).is_none());
+        assert!(probe_stop_piece(&shared, &cfg, 99, 1, "stop", spoken_end).is_none(), "a pause-split bare stop is not a probe stop");
+        assert!(probe_stop_piece(&shared, &cfg, 99, 1, "stop chat", spoken_end).is_some());
+        assert!(probe_stop_piece_at(&shared, &cfg, 4, 7, "stop chat", spoken_end).is_none());
+        assert!(probe_stop_piece_at(&shared, &cfg, 4, 7, "stop chat", spoken_end - Duration::from_millis(10)).is_none());
+        assert!(probe_stop_piece_at(&shared, &cfg, 4, 7, "stop chat", later).is_some());
+    }
+
+    #[test]
+    fn live_pause_stays_on_the_sequential_probe_path() {
+        let shared = Arc::new(Shared::default());
+        let cfg = Config::default();
+        let (cmd_tx, _cmd_rx) = unbounded();
+        let (out_tx, out_rx) = unbounded();
+        let (live_tx, live_rx) = unbounded();
+        let now = Instant::now();
+        let meta = SegmentMeta {
+            session: 1,
+            epoch: 2,
+            capture: CaptureKind::Dictate,
+            seg_start: now,
+            last_voice: now,
+            probe_used: true,
+        };
+        send_live_segment(&shared, &cmd_tx, &out_tx, &live_tx, &cfg, meta, vec![0.0; FRAME], false);
+        assert!(live_rx.try_recv().is_ok(), "a later segment must not bypass earlier probe transcription");
+        assert!(out_rx.try_recv().is_err());
+
+        send_live_segment(&shared, &cmd_tx, &out_tx, &live_tx, &cfg, SegmentMeta { probe_used: false, ..meta }, vec![0.0; FRAME], false);
+        assert!(out_rx.try_recv().is_ok(), "a session that never used probes keeps the direct path");
+        assert!(live_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn headphone_barge_in_keeps_only_normal_dictation_open() {
+        let shared = Shared::default();
+        shared.recording.store(true, Ordering::SeqCst);
+        shared.set_voice(true);
+        let cfg = Config::default();
+        assert!(shared.dictating());
+        assert!(!shared.mic_muted(&cfg));
+        assert!(stop_probe_active(&shared));
+        let muted = Config { dictation_barge_in: false, ..cfg.clone() };
+        assert!(shared.mic_muted(&muted));
+        shared.chat_recording.store(true, Ordering::SeqCst);
+        assert!(shared.mic_muted(&cfg), "the dictation bypass must not open chat recorders");
+    }
+
+    #[test]
+    fn exact_stop_bypasses_intent_without_changing_recording_rules() {
+        let cfg = Config::default();
+        assert!(matches!(exact_stop_piece("Stop task.", &cfg), Some(Piece::Agent(_))));
+        assert!(matches!(exact_stop_piece("stop speech control", &cfg), Some(Piece::Stop)));
+        assert!(exact_stop_piece("stop the music in Spotify", &cfg).is_none());
+        assert!(exact_stop_piece("please stop task", &cfg).is_none(), "mixed phrases still use the ordered parser");
+        assert!(ignore_short_non_stop(true, false));
+        assert!(!ignore_short_non_stop(true, true), "a short exact stop remains actionable");
+        assert!(!ignore_short_non_stop(false, false));
+        assert!(!stop_bypass_needed(false, false, false), "normal dictation keeps its old parsing behavior");
+        assert!(stop_bypass_needed(true, false, false));
+        assert!(stop_bypass_needed(false, true, false), "a late stop remains global");
+        assert!(stop_bypass_needed(false, false, true));
+    }
+
+    #[test]
+    fn ai_work_keeps_only_dictation_open() {
+        assert!(ai_keeps_dictation_open(CaptureKind::Dictate, true, false, false));
+        assert!(ai_keeps_dictation_open(CaptureKind::Dictate, false, true, false));
+        assert!(ai_keeps_dictation_open(CaptureKind::Dictate, false, false, true));
+        assert!(!ai_keeps_dictation_open(CaptureKind::Dictate, false, false, false));
+        assert!(!ai_keeps_dictation_open(CaptureKind::Agent, true, true, true));
+        assert!(!ai_keeps_dictation_open(CaptureKind::Chat, true, true, true));
+    }
+
+    #[test]
+    fn chat_silence_auto_stop_also_applies_to_batch_recordings() {
+        let cfg = Config { chat_silence_s: 2.0, auto_stop_silence_s: 15.0, ..Config::default() };
+        let recent = Instant::now();
+        let old = Instant::now() - Duration::from_secs(3);
+        assert!(auto_stop_after_silence(CaptureKind::Chat, Mode::Batch, false, &cfg, true, old));
+        assert!(!auto_stop_after_silence(CaptureKind::Chat, Mode::Batch, false, &cfg, true, recent));
+        assert!(!auto_stop_after_silence(CaptureKind::Chat, Mode::Batch, false, &cfg, false, old));
+        assert!(!auto_stop_after_silence(CaptureKind::Agent, Mode::Batch, false, &cfg, true, old));
+        assert!(!auto_stop_after_silence(CaptureKind::Dictate, Mode::Batch, false, &cfg, true, old));
+        assert!(!auto_stop_after_silence(CaptureKind::Dictate, Mode::LivePause, true, &cfg, true, old));
+        assert!(!auto_stop_after_silence(CaptureKind::Dictate, Mode::LivePause, false, &cfg, true, old));
+        let short = Config { auto_stop_silence_s: 2.0, ..cfg };
+        assert!(auto_stop_after_silence(CaptureKind::Dictate, Mode::LivePause, false, &short, true, old));
+    }
+
+    #[test]
+    fn busy_status_shows_the_fixed_plan() {
+        let shared = Shared::default();
+        shared.set_job(Some("do the task"));
+        {
+            let mut slot = shared.job.lock().unwrap();
+            let job = slot.as_mut().unwrap();
+            job.now = "Working now".into();
+            job.plan = "1. Open the document\n2. Press f11".into();
+        }
+        let status = shared.status();
+        assert!(status.body.contains("Working now\nPlan:\n1. Open the document\n2. Press f11"));
+        shared.set_job(None);
     }
 
     #[test]
@@ -1429,11 +2254,62 @@ mod tests {
     }
 
     #[test]
+    fn batch_audio_preserves_follow_up_and_excludes_discarded_ranges() {
+        let samples = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        assert_eq!(batch_audio(&samples, 2, &[]), vec![3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(batch_audio(&samples, 2, &[(4, 5)]), vec![3.0, 4.0, 6.0]);
+        assert_eq!(batch_audio(&samples, 0, &[(1, 3), (4, 5)]), vec![1.0, 4.0, 6.0]);
+        assert_eq!(batch_audio(&samples, 5, &[(2, 4)]), vec![6.0], "a stale gap below the floor must not erase follow-up audio");
+        assert!(batch_audio(&samples, 99, &[]).is_empty());
+        assert!(!should_transcribe_batch(false, &samples), "silent buffers must not reach the paid STT API");
+        assert!(!should_transcribe_batch(true, &[]), "fully discarded audio must not be sent");
+        assert!(should_transcribe_batch(true, &samples));
+
+        let mut floor = 0;
+        advance_batch_floor(&mut floor, samples.len(), Some(4));
+        advance_batch_floor(&mut floor, samples.len(), Some(2));
+        assert_eq!(floor, 4, "an older concurrent stop must not move the floor backwards");
+        assert_eq!(batch_audio(&samples, floor, &[]), vec![5.0, 6.0]);
+        advance_batch_floor(&mut floor, samples.len(), None);
+        assert!(batch_audio(&samples, floor, &[]).is_empty());
+    }
+
+    #[test]
     fn continuation_uses_the_newest_epoch_for_later_pieces() {
-        assert_eq!(effective_epoch(1, 0, Some((1, 1))), 1);
-        assert_eq!(effective_epoch(1, 2, Some((1, 1))), 2);
-        assert_eq!(effective_epoch(2, 0, Some((1, 1))), 0);
-        assert_eq!(effective_epoch(1, 0, None), 0);
+        let since = Instant::now();
+        let before = since - Duration::from_millis(10);
+        let after = since + Duration::from_millis(10);
+        let marker = StopProbeMarker {
+            session: 1,
+            epoch: 0,
+            text: "stop task".into(),
+            spoken_end: since,
+            new_epoch: 1,
+            continue_session: true,
+        };
+        assert_eq!(effective_epoch(1, 0, after, Some(marker.clone())), 1);
+        assert_eq!(effective_epoch(1, 0, since, Some(marker.clone())), 0, "the stop segment itself must not be revived");
+        assert_eq!(effective_epoch(1, 0, before, Some(marker.clone())), 0, "pre-stop audio must not be revived");
+        assert_eq!(effective_epoch(1, 2, before, Some(marker.clone())), 2);
+        assert_eq!(effective_epoch(2, 0, after, Some(marker.clone())), 0);
+        assert_eq!(effective_epoch(1, 0, after, None), 0);
+        let no_continue = StopProbeMarker { continue_session: false, ..marker };
+        assert_eq!(effective_epoch(1, 0, after, Some(no_continue)), 0, "recording-stop phrases never continue a session");
+    }
+
+    #[test]
+    fn continuation_marker_uses_the_newest_stop() {
+        let shared = Shared::default();
+        let first = Instant::now();
+        let second = first + Duration::from_millis(20);
+        shared.mark_stop_probe(1, 0, "stop task", first, 1, true);
+        shared.mark_stop_probe(1, 0, "stop chat", second, 2, true);
+        let newest = shared.continuation_for(1, 0).unwrap();
+        assert_eq!(newest.new_epoch, 2);
+        assert_eq!(effective_epoch(1, 0, second + Duration::from_millis(1), Some(newest)), 2);
+
+        shared.mark_stop_probe(1, 0, "stop chat", first, 3, true);
+        assert_eq!(shared.continuation_for(1, 0).unwrap().new_epoch, 2, "an older duplicate must not replace the newer marker");
     }
 
     /// Voert gesproken zinnen echt uit in het venster "TargetTest" (form4.ps1): een tekstvak op (350, 250) en een knop op (175, 440).

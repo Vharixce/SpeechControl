@@ -7,7 +7,7 @@ use std::path::PathBuf;
 pub const STOP_TYPING: &str = "stop typing, stop met typen";
 
 /// Deze zinnen stoppen de agent meteen, ook tijdens een vraag of een volle wachtrij.
-pub const STOP_AGENT: &str = "stop task, stop the task, stop agent, stop the agent, stop de taak, stop de agent, stop speech control";
+pub const STOP_AGENT: &str = "stop task, stop the task, stop agent, stop the agent, stop de taak, stop de agent, stop speech control, stop speechcontrol, stop chat";
 
 /// Hoeveel de AI hardop zegt.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -239,6 +239,8 @@ pub struct Config {
     pub agent_ask: bool,
     /// Negeer de microfoon terwijl de AI praat (anders hoort hij zichzelf via de speakers).
     pub mute_while_talking: bool,
+    /// Laat dicteer- en antwoordopnames de AI onderbreken; bedoeld voor een headset.
+    pub dictation_barge_in: bool,
     /// Klein statusvenster op het scherm (bezig / wacht op jou / klaar).
     pub status_panel: bool,
     /// Laat het statusvenster klein staan ("Ready") als er niets loopt.
@@ -254,6 +256,8 @@ pub struct Config {
     pub chat_questions: bool,
     /// Blijf ook na chatberichten naar een vervolgantwoord luisteren.
     pub chat_continuous: bool,
+    /// Stuur een spraakbericht automatisch na zoveel seconden stilte.
+    pub chat_silence_s: f32,
     /// Bewaar de chatgeschiedenis lokaal op deze pc.
     pub save_chat_history: bool,
 
@@ -355,6 +359,7 @@ impl Default for Config {
             agent_confirm_start: false,
             agent_ask: true,
             mute_while_talking: true,
+            dictation_barge_in: true,
             status_panel: true,
             status_always: true,
             chat_model: "mistral-5-flash".into(),
@@ -362,6 +367,7 @@ impl Default for Config {
             chat_speak: true,
             chat_questions: true,
             chat_continuous: false,
+            chat_silence_s: 1.2,
             save_chat_history: true,
             save_screenshots: true,
             screen_ocr: true,
@@ -547,15 +553,19 @@ mod tests {
     fn existing_config_defaults_to_contextual_chat_questions() {
         let cfg: Config = serde_json::from_str("{}").unwrap();
         assert!(cfg.chat_questions);
+        assert_eq!(cfg.chat_silence_s, 1.2);
+        assert!(cfg.dictation_barge_in);
+        assert!(cfg.stt_context().iter().any(|word| word == "stop chat"));
         assert_eq!(cfg.command_detection, CommandDetection::Commands);
     }
 
     #[test]
     fn conversation_mode_survives_config_roundtrip() {
-        let cfg = Config { command_detection: CommandDetection::Conversation, ..Config::default() };
+        let cfg = Config { command_detection: CommandDetection::Conversation, chat_silence_s: 3.4, ..Config::default() };
         let json = serde_json::to_string(&cfg).unwrap();
         let restored: Config = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.command_detection, CommandDetection::Conversation);
+        assert_eq!(restored.chat_silence_s, 3.4);
         assert!(restored.chat_questions);
     }
 }
