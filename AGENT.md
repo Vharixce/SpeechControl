@@ -1,4 +1,4 @@
-# AGENTS.md
+# AGENT.md
 
 Instructies voor coding agents die aan dit project werken (Voice Control: Rust/egui Windows-app voor dicteren, voorlezen en spraakcommando's).
 
@@ -299,13 +299,30 @@ Engelse samenvatting en vermeld het buildresultaat daarin.
   `rm -f target/debug/build/speechcontrol/*/out/*.pdb target/debug/build/speechcontrol/*/out/*.exe`
 - Draai ook `cargo test` als er tests zijn; vermeld het resultaat in de samenvatting.
 
+## Commit en push na elke afgeronde taak
+
+- Commit en push **elke afgeronde taak zelf**, ook pure documentatie-wijzigingen: rond de tests en
+  de release-build af, voeg alle gewijzigde bestanden toe met `git add`, commit met `git commit`
+  en push daarna met `git push origin master`. Wacht niet tot de gebruiker daar expliciet om vraagt.
+- Gebruik de Engelse samenvatting uit de volgende sectie als **commit message** (titelregel plus
+  bullets, precies zoals die in je antwoord staat).
+- Een push naar `master` start automatisch de GitHub Actions-workflow die de release bouwt en
+  publiceert; dat is de bedoeling. Publiceer verder niets buiten deze workflow om (geen handmatige
+  releases of tags zonder overleg met de gebruiker).
+- Commit alleen werk dat compleet en geverifieerd is (tests groen, build geslaagd). Ligt er nog een
+  eerder afgeronde taak ongecommit in de working tree, commit die dan eerst als eigen commit met
+  zijn eigen samenvatting voordat je aan de nieuwe taak begint.
+- Twijfel je over de scope (bijvoorbeeld een destructieve actie of wijzigingen buiten de repo),
+  vraag dat dan eerst aan de gebruiker in plaats van te committen en pushen.
+
 ## Verplichte Engelse commit-samenvatting na elke prompt
 
 Rond je een prompt volledig af, eindig je je antwoord dan **altijd** met een samenvatting
 **in het Engels** over wat je hebt gedaan. Dit geldt voor elke prompt, ook als je alleen
-documentatie zoals deze AGENTS.md of README.md hebt aangepast. De laatste tekst van je antwoord
-moet direct als **commit message** te kopiëren zijn; geef dus niet alleen een Nederlandstalige
-chatuitleg. De gebruiker plakt deze samenvatting onbewerkt in Git.
+documentatie zoals deze AGENT.md of README.md hebt aangepast. De laatste tekst van je antwoord
+moet direct als **commit message** te gebruiken zijn; geef dus niet alleen een Nederlandstalige
+chatuitleg. Je gebruikt deze samenvatting zelf als commit message (zie de sectie
+'Commit en push na elke afgeronde taak').
 
 ### Format van de samenvatting
 
@@ -320,5 +337,5 @@ chatuitleg. De gebruiker plakt deze samenvatting onbewerkt in Git.
 4. Schrijf de samenvatting zo dat hij direct als commit message gebruikt kan worden:
    platte tekst met een titelregel en bullets, geen chat-opmaak die alleen in een gesprek werkt, geen emoji.
 
-Commit zelf niet, tenzij de gebruiker daar expliciet om vraagt; de samenvatting is bedoeld
-voor de gebruiker om zelf te committen.
+De samenvatting is tegelijk de commit message waarmee je de taak zelf commit en pusht
+(zie 'Commit en push na elke afgeronde taak'); de gebruiker kan hem ook zelf hergebruiken.
