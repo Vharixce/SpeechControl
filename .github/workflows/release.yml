@@ -56,7 +56,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $tag = "latest"
           $version = (Get-Content "latest.json" -Raw | ConvertFrom-Json).version
-          $notes = "Automated build of SpeechControl $version from commit ${{ github.sha }}.`n`nThe repository README and this executable come from the same commit. The app verifies the SHA-256 in latest.json before installing. The latest tag is a download channel; latest.json identifies the exact build."
+          $notes = "Automated build of Voice Control $version from commit ${{ github.sha }}.`n`nThe repository README and this executable come from the same commit. The app verifies the SHA-256 in latest.json before installing. The latest tag is a download channel; latest.json identifies the exact build."
           $releaseExists = $true
           try {
             $null = gh release view $tag 2>$null
@@ -67,8 +67,8 @@ jobs:
           if ($releaseExists) {
             gh release upload $tag "SpeechControl.exe" "latest.json" --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit $tag --title "Latest SpeechControl $version" --notes $notes --target "${{ github.sha }}"
+            gh release edit $tag --title "Latest Voice Control $version" --notes $notes --target "${{ github.sha }}"
           } else {
-            gh release create $tag "SpeechControl.exe" "latest.json" --title "Latest SpeechControl $version" --notes $notes --target "${{ github.sha }}"
+            gh release create $tag "SpeechControl.exe" "latest.json" --title "Latest Voice Control $version" --notes $notes --target "${{ github.sha }}"
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

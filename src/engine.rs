@@ -2092,20 +2092,34 @@ mod tests {
         assert!(is_stop_piece(&Piece::Agent("stop task".into())));
         assert!(is_stop_piece(&Piece::Agent("stop speech control".into())));
         assert!(is_stop_piece(&Piece::Agent("stop speechcontrol".into())));
+        assert!(is_stop_piece(&Piece::Agent("stop voice control".into())));
+        assert!(is_stop_piece(&Piece::Agent("stop voicecontrol".into())));
         assert!(is_stop_piece(&Piece::Agent("stop chat".into())));
         assert!(!is_stop_piece(&Piece::Agent("open Spotify".into())));
         let cfg = Config::default();
         assert!(stop_recording_piece(&Piece::Stop, &cfg));
         assert!(!stop_recording_piece(&Piece::Agent("stop task".into()), &cfg));
         assert!(stop_recording_piece(&Piece::Agent("stop speech control".into()), &cfg));
+        // Beide schrijfwijzen van de huidige productnaam stoppen ook de opname
+        assert!(stop_recording_piece(&Piece::Agent("stop voice control".into()), &cfg));
+        assert!(stop_recording_piece(&Piece::Agent("stop voicecontrol".into()), &cfg));
         let custom = Config { stop_word: "stop dictating".into(), ..Config::default() };
         assert!(stop_recording_piece(&Piece::Agent("stop speech control".into()), &custom));
         assert!(stop_recording_piece(&Piece::Agent("stop speechcontrol".into()), &custom));
+        assert!(stop_recording_piece(&Piece::Agent("stop voice control".into()), &custom));
+        assert!(stop_recording_piece(&Piece::Agent("stop voicecontrol".into()), &custom));
         assert!(stop_recording_piece(&Piece::Agent("stop dictating".into()), &custom));
         assert!(!stop_recording_piece(&Piece::Agent("stop task".into()), &custom));
         assert!(!stop_recording_piece(&Piece::Agent("stop chat".into()), &custom));
         assert!(matches!(exact_stop_piece("stop speechcontrol", &custom), Some(Piece::Agent(_))));
         assert!(matches!(exact_stop_piece("stop chat", &custom), Some(Piece::Agent(_))));
+        // "stop voicecontrol" (één woord) is een exacte stop in elke route: bypass, probe en opname-stop
+        for text in ["stop voice control", "stop voicecontrol", "Stop VoiceControl!"] {
+            let piece = exact_stop_piece(text, &cfg).expect("voice-name stop must bypass the intent model");
+            assert!(is_stop_piece(&piece), "{text}");
+            assert!(stop_recording_piece(&piece, &cfg), "{text}");
+            assert!(probe_phrase(text, &cfg), "{text}");
+        }
     }
 
     #[test]
@@ -2191,7 +2205,11 @@ mod tests {
     fn exact_stop_bypasses_intent_without_changing_recording_rules() {
         let cfg = Config::default();
         assert!(matches!(exact_stop_piece("Stop task.", &cfg), Some(Piece::Agent(_))));
-        assert!(matches!(exact_stop_piece("stop speech control", &cfg), Some(Piece::Stop)));
+        assert!(matches!(exact_stop_piece("stop voice control", &cfg), Some(Piece::Stop)), "the default stop word is an exact Stop");
+        assert!(
+            matches!(exact_stop_piece("stop speech control", &cfg), Some(Piece::Agent(_))),
+            "the old product name still stops via the built-in phrases"
+        );
         assert!(exact_stop_piece("stop the music in Spotify", &cfg).is_none());
         assert!(exact_stop_piece("please stop task", &cfg).is_none(), "mixed phrases still use the ordered parser");
         assert!(ignore_short_non_stop(true, false));

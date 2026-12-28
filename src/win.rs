@@ -1,5 +1,6 @@
 //! Kleine Windows-hulpfuncties: focus, muis, toetsstatus, geluid.
 
+use crate::branding::DISPLAY_NAME;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, POINT};
@@ -17,7 +18,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 /// Titel van het hoofdvenster.
-pub const TITLE: &str = "SpeechControl";
+pub const TITLE: &str = DISPLAY_NAME;
 
 /// Geef het hoofdvenster het icoon uit het .exe-bestand (zie build.rs), in precies de maten die Windows vraagt.
 pub fn set_window_icon() {
@@ -65,7 +66,7 @@ fn window_pid(h: HWND) -> u32 {
 }
 
 /// Houdt in de achtergrond bij welk venster (buiten dit programma) als laatste actief was,
-/// zodat getypte tekst daar terechtkomt, ook als je op de knop in SpeechControl klikte.
+/// zodat getypte tekst daar terechtkomt, ook als je op de knop in Voice Control klikte.
 pub fn start_focus_tracker() {
     let me = std::process::id();
     std::thread::spawn(move || {
@@ -79,7 +80,7 @@ pub fn start_focus_tracker() {
     });
 }
 
-/// Zorgt dat het doelvenster de focus heeft (als SpeechControl zelf nu voorop staat).
+/// Zorgt dat het doelvenster de focus heeft (als Voice Control zelf nu voorop staat).
 pub fn ensure_target_focus() {
     let me = std::process::id();
     let fg = unsafe { GetForegroundWindow() };
@@ -92,7 +93,7 @@ pub fn ensure_target_focus() {
     }
 }
 
-/// Het hoofdvenster onder de muis (als het niet van SpeechControl zelf is): (x, y, venster).
+/// Het hoofdvenster onder de muis (als het niet van Voice Control zelf is): (x, y, venster).
 pub fn window_under_cursor() -> Option<(i32, i32, isize)> {
     let (x, y) = cursor_pos();
     let h = unsafe { WindowFromPoint(POINT { x, y }) };
@@ -232,7 +233,7 @@ pub fn stop_sound() {
 }
 
 /// Zet "Start met Windows" aan of uit: schrijft (of verwijdert) de Run-sleutel in de registry,
-/// zodat SpeechControl mee start en de wake-zin ("start speechcontrol") altijd werkt.
+/// zodat Voice Control mee start en de wake-zin ("start speech control") altijd werkt.
 pub fn set_autostart(on: bool) -> Result<(), String> {
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{

@@ -1,4 +1,4 @@
-"""Draws the SpeechControl icon (a microphone with a mouse cursor next to it).
+"""Draws the Voice Control icon (a microphone with a mouse cursor next to it).
 
 python assets/make_icon.py   ->  assets/icon.ico (all sizes) and assets/logo.png (256 px)
 """

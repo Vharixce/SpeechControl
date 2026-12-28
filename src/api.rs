@@ -486,7 +486,7 @@ mod tests {
         cfg.stt_provider = crate::config::SttProvider::Custom;
         cfg.custom_base_url = "http://127.0.0.1:8765/v1".into();
         cfg.custom_key = "testkey".into();
-        cfg.context_words = "Voxtral, SpeechControl".into();
+        cfg.context_words = "Voxtral, Voice Control".into();
         let wav = crate::audio::to_wav(&vec![0.1f32; 16000]);
         let text = super::transcribe(&cfg, wav).unwrap();
         println!("server zag: {text}");

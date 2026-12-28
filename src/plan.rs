@@ -627,13 +627,21 @@ pub fn prompt(text: &str, cfg: &Config, forced: bool, writing: Option<&str>) -> 
         None => String::new(),
     };
     let sure = if forced { "\nThe speaker explicitly said \"command\" first, so this IS a command: give at least one computer action step.\n" } else { "" };
+    // Regel 3: spraak die geen commando is. Met chat_questions gaat wat de spreker aan de
+    // assistent richt en wat onmogelijk een pc-opdracht kan zijn naar de chat in plaats van
+    // naar "geen commando"; spraak aan andere mensen blijft genegeerd.
+    let noise_rule = if cfg.chat_questions {
+        "3. The microphone also picks up speech that is not a command. If the speaker is clearly talking to other people or to themselves, or it is an exclamation, laughter or a single unclear word, answer {\"steps\":[]}: that is not for the assistant. But if the speaker is addressing the assistant and what they said could not possibly be a PC command - small talk, a remark, an opinion, a story, telling what happened - treat it as conversation and use a chat step (rule 4), not empty steps. A sentence that asks for something this computer can do (open, close, search, go to, remove, select, scroll, play, send, turn on) is a command.\n\n"
+    } else {
+        "3. The microphone also picks up things that are not for the computer: exclamations, laughter, single unclear words, remarks about how it is going, telling what happened or what someone or something did (\"it opened a new tab\", \"hij heeft geklikt\"), explanations of what a command is, names or words that say no action, stories, and talking to other people. For those answer {\"steps\":[]}. A sentence that asks for something this computer can do (open, close, search, go to, remove, select, scroll, play, send, turn on) is a command.\n\n"
+    };
     let chat_rule = if cfg.chat_questions {
-        "4. Distinguish PC actions from conversation. If the speaker wants an answer, explanation, opinion or information (including \"look up ...\" or \"tell me how ... works\"), use a chat step for that part instead of performing it on the PC, even when phrased as a command. Use recent context only to resolve references. Do NOT use chat for an explicit PC operation (open, click, press, change or send), for searching within a named app or website, or after an explicit command word. When a PC action is clear, choose it; when unsure between action and information, choose the PC action.\n\n"
+        "4. Distinguish PC actions from conversation. If the speaker wants an answer, explanation, opinion or information (including \"look up ...\" or \"tell me how ... works\"), or is simply talking to the assistant (small talk, remarks, stories, sharing something that could not possibly be a PC command), use a chat step for that part instead of performing it on the PC, even when phrased as a command. Use recent context only to resolve references. Do NOT use chat for an explicit PC operation (open, click, press, change or send), for searching within a named app or website, or after an explicit command word. When a PC action is clear, choose it; when unsure between action and information, choose the PC action.\n\n"
     } else {
         ""
     };
     let chat_step = if cfg.chat_questions {
-        "- {\"do\":\"chat\",\"text\":\"the full informational request\"}: answer conversationally in Chat, without PC actions. Copy the request, do not answer it yourself. Use only for rule 4.\n"
+        "- {\"do\":\"chat\",\"text\":\"the full request or remark\"}: answer conversationally in Chat, without PC actions. Copy what they said, do not answer it yourself. Use only for rule 4.\n"
     } else {
         ""
     };
@@ -656,11 +664,7 @@ pub fn prompt(text: &str, cfg: &Config, forced: bool, writing: Option<&str>) -> 
          the content. Examples: \"write a short poem about a fox\" and \"schrijf een kort gedicht over een vos\" are tasks; \"write hello\" \
          and \"write see you tomorrow\" are literal write steps. \"type\" and explicitly configured write words are always literal. \
          When unsure, choose the literal write step. This exception overrides rule 3.\n\
-         3. The microphone also picks up things that are not for the computer: exclamations, laughter, single unclear words, remarks about how it \
-         is going, telling what happened or what someone or something did (\"it opened a new tab\", \"hij heeft geklikt\"), explanations of what \
-         a command is, names or words that say no action, stories, and talking to other people. For those answer {{\"steps\":[]}}. A sentence that \
-         asks for something this computer can do (open, close, search, go to, remove, select, scroll, play, send, turn on) is a command.\n\n\
-         {chat_rule}Possible steps:\n\
+         {noise_rule}{chat_rule}Possible steps:\n\
          - {{\"do\":\"keys\",\"keys\":\"ctrl+a, backspace\"}}: press keys, several separated by commas. Names: ctrl shift alt win enter tab escape \
          space backspace delete up down left right home end pageup pagedown f1-f24 volumeup volumedown mute playpause next prev, letters, digits. \
          Use this for everything a common shortcut does in the window that is open now: select all, remove or clear the text (ctrl+a, backspace), \
@@ -1021,6 +1025,28 @@ mod tests {
             false,
         )
         .is_none());
+    }
+
+    #[test]
+    fn obvious_chat_is_routed_to_chat_not_unknown() {
+        // Met chat_questions stuurt regel 3 een duidelijk gesprek (dat onmogelijk een
+        // pc-opdracht kan zijn) naar de chat in plaats van naar "geen commando".
+        let p = prompt("I had a really nice day today.", &cfg(), false, None);
+        assert!(p.contains("could not possibly be a PC command"), "obvious chat must go to chat: {p}");
+        assert!(p.contains("talking to other people"), "speech to others stays ignored: {p}");
+        // Zonder chat_questions blijft de oude regel 3 en is er geen chatstap.
+        let mut off = cfg();
+        off.chat_questions = false;
+        let p = prompt("I had a really nice day today.", &off, false, None);
+        assert!(!p.contains("could not possibly be a PC command"));
+        assert!(!p.contains("\"do\":\"chat\""));
+        // Een chatstap van het model voor een gewone mededeling wordt een Chat-stuk
+        // met de hele zin, niet een "I don't know how to do this".
+        let pieces = parse("I had a really nice day today.", &cfg(), Carry::None, None, &mut |_| {
+            Some(r#"{"steps":[{"do":"chat","text":"small talk"}]}"#.into())
+        })
+        .0;
+        assert_eq!(pieces, vec![Piece::Chat("I had a really nice day today".into())]);
     }
 
     #[test]

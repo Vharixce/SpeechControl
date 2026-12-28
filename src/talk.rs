@@ -113,9 +113,11 @@ pub fn is_stop_with_config(text: &str, cfg: &Config) -> bool {
 }
 
 /// Deze zinnen stoppen naast de AI ook de actieve dicteeropname.
+/// Beide productnamen blijven geldig, zodat een stop na de hernoeming nooit mist.
 pub fn is_recording_stop(text: &str, cfg: &Config) -> bool {
     let p = plain(text);
-    matches!(p.as_str(), "stop speech control" | "stop speechcontrol") || configured_stop_word(&p, cfg)
+    matches!(p.as_str(), "stop speech control" | "stop speechcontrol" | "stop voice control" | "stop voicecontrol")
+        || configured_stop_word(&p, cfg)
 }
 
 /// Ja/nee herkennen. Bewust streng, want hiermee geef je toestemming: een "nee"-woord wint altijd,
@@ -439,20 +441,18 @@ impl Talk {
         }
     }
 
-    /// Lees een antwoord niet voor terwijl dicteren loopt: de echo-demping zou dan
-    /// nieuwe gebruikersaudio kunnen weggooien. Wacht kort en laat het anders staan.
-    fn say_chat_when_idle(&self, text: &str) {
+    /// Een chatantwoord wordt altijd voorgelezen, ook terwijl een dicteeropname nog openstaat
+    /// (bij Live per pause blijft die sessie open; voorheen viel het antwoord dan stilletjes weg).
+    /// De spraakthread wacht zelf netjes tot je uitgepraat bent, zodat de stem je niet midden in
+    /// een zin onderbreekt. Met luidsprekers en barge-in uit dempt mute_while_talking de microfoon
+    /// tijdens het voorlezen; met een headset mag barge-in de stem onderbreken.
+    fn speak_chat_answer(&self, text: &str) {
         let sh = &self.shared;
-        let start = Instant::now();
-        while sh.recording.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(8) && !agent::stopped() {
-            std::thread::sleep(Duration::from_millis(30));
-        }
         if agent::stopped() {
             return;
         }
         if sh.recording.load(Ordering::SeqCst) {
-            sh.log("Chat answer kept silent because dictation is still active".into());
-            return;
+            sh.log("Chat answer is read aloud while dictation is still active".into());
         }
         self.say_chat(text, None);
     }
@@ -946,7 +946,7 @@ fn run_chat(shared: &Arc<Shared>, first: String, continuous: bool) {
                 shared.repaint();
                 if !continue_talking {
                     if cfg.chat_speak && !agent::stopped() {
-                        talk.say_chat_when_idle(&answer);
+                        talk.speak_chat_answer(&answer);
                     }
                     break;
                 }
@@ -1111,6 +1111,8 @@ mod tests {
         assert!(is_stop("Stop task."));
         assert!(is_stop("stop speech control"));
         assert!(is_stop("stop speechcontrol"));
+        assert!(is_stop("stop voice control"));
+        assert!(is_stop("stop voicecontrol"));
         assert!(is_stop("stop chat"));
         assert!(!is_stop("stop chatging"));
         assert!(is_stop("stop de taak"));
@@ -1145,6 +1147,8 @@ mod tests {
         assert_eq!(interpret_with_config("stop chat", false, &cfg), Reply::Stopped);
         assert_eq!(interpret_with_config("hello", false, &cfg), Reply::Text("hello".into()));
         assert!(is_recording_stop("stop speechcontrol", &cfg));
+        assert!(is_recording_stop("stop voice control", &cfg));
+        assert!(is_recording_stop("stop voicecontrol", &cfg));
         assert!(is_recording_stop("stop dictating", &cfg));
         assert!(!is_recording_stop("stop task", &cfg));
         assert!(!is_recording_stop("stop chat", &cfg));

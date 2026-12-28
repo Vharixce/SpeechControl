@@ -1,13 +1,14 @@
 # AGENTS.md
 
-Instructies voor coding agents die aan dit project werken (SpeechControl: Rust/egui Windows-app voor dicteren, voorlezen en spraakcommando's).
+Instructies voor coding agents die aan dit project werken (Voice Control: Rust/egui Windows-app voor dicteren, voorlezen en spraakcommando's).
 
 ## Stop de agent altijd
 
 - `stop task`, `stop chat` en het exact ingestelde stopwoord moeten de huidige agenttaak
   onmiddellijk stoppen en de wachtrij legen, niet als nieuwe taak in die wachtrij komen.
-  `stop chat` beëindigt ook het gesprek. De ingebouwde phrases `stop speech control` en
-  `stop speechcontrol` stoppen ook de actieve opname; `stop task` en `stop chat` doen dat niet.
+  `stop chat` beëindigt ook het gesprek. De ingebouwde phrases `stop voice control` en
+  `stop voicecontrol` stoppen ook de actieve opname (de oude namen `stop speech control` en
+  `stop speechcontrol` blijven als ingebouwde phrases geldig); `stop task` en `stop chat` doen dat niet.
 - Laat elke dicteeropname tijdens agent- en chatwerk open, ook tijdens stille verwerkingsperiodes;
   de auto-stop-stilte-timer schuift dan mee. Exacte stopzinnen worden vóór het intentmodel afgehandeld.
   **After recording** gebruikt korte side-buffer-probes vóór de eindtranscriptie; **Live per pause**
@@ -96,6 +97,18 @@ Instructies voor coding agents die aan dit project werken (SpeechControl: Rust/e
   commandowoord filtert chatstappen alsnog weg; directe toetsen/klikken en `hey computer` blijven
   pc-acties. Bij twijfel kiest de prompt een pc-actie. Zonder `chat_questions` bevat de prompt geen
   chatstap en weigert `read_plan` die ook.
+- Met `chat_questions` aan stuurt regel 3 van de intentprompt (`noise_rule` in `plan::prompt`) ook
+  duidelijke gespreksspraak naar de chat: wat de spreker aan de assistent richt en wat onmogelijk een
+  pc-opdracht kan zijn (small talk, opmerkingen, meningen, verhalen) krijgt een chatstap in plaats van
+  lege stappen ("Not a command"). Spraak die duidelijk niet aan de assistent gericht is (praten tegen
+  andere mensen, lachen, uitroepen, losse onduidelijk woorden) blijft genegeerd met lege stappen.
+  Regel 4 dekt zowel informatieve vragen als "gewoon praten tegen de assistent". Zonder
+  `chat_questions` blijft de oude regel 3 ongewijzigd.
+- De UI bij *Command detection* biedt drie modi: **Computer commands** (`Commands`), **Chatting**
+  (`Conversation`) en **Typing** (`Explicit`). De oudere modi `Phrases` en `Ai` staan niet meer in de
+  lijst maar blijven in de code werken voor configs die ze nog gebruiken; de UI toont dan een
+  waarschuwing. Verwijder ze niet stilletjes uit de enum: oude configbestanden moeten blijven
+  deserialiseren.
 - Gemengde agent- en chatstappen blijven afzonderlijk en in volgorde. `needs_agent_sequence` stuurt
   reeksen met AI-werk en meerdere stappen, en macro's met een AI-klik, naar de taakworker; een losse
   `Agent` of `AiClick` gebruikt het directe asynchrone `submit_at`-pad. Statusvragen en stops worden
@@ -109,9 +122,12 @@ Instructies voor coding agents die aan dit project werken (SpeechControl: Rust/e
   krijgt het vorige spraakstuk als gelabelde context in het zichtbare bericht; `chat::current_query`
   sluit die context uit van de webquery. Always conversation hoeft dit niet, want al zijn beurten
   staan al in dezelfde geschiedenis.
-- `say_chat_when_idle` wacht maximaal 8 seconden tot dicteren stopt voordat een antwoord wordt
-  voorgelezen; blijft de opname actief, blijft het antwoord stil om echo-demping en audioverlies te
-  voorkomen. `begin` controleert het question-slot vlak vóór `Recorder::start` opnieuw en houdt het
+- `talk::speak_chat_answer` leest een chatantwoord altijd voor, ook terwijl een dicteeropname nog
+  openstaat (bij Live per pause blijft die sessie open); een antwoord mag nooit stilletjes
+  vervallen. De spraakthread wacht via `user_is_talking` zelf netjes tot de gebruiker is
+  uitgepraat (maximaal `POLITE_MAX`) in plaats van midden in een zin te praten. Met luidsprekers
+  blijft de combinatie `dictation_barge_in=false` + `mute_while_talking=true` nodig tegen echo;
+  met een headset mag barge-in de voorgelezen stem onderbreken. `begin` controleert het question-slot vlak vóór `Recorder::start` opnieuw en houdt het
   daarna vast tot `recording=true`; de piep valt buiten het slot. Chat en agent-`ask` controleren na
   het claimen nog eens. Een aparte vraagmicrofoon en een andere opname mogen niet tegelijk openen,
   maar een al lopende gewone dicteeropname levert haar antwoord via `route_dictated_answer` en
@@ -199,10 +215,10 @@ Instructies voor coding agents die aan dit project werken (SpeechControl: Rust/e
   het antwoord consumeren. Agent/chat delen één vraagslot zodat ze niet tegelijk een microfoon
   openen. Tijdens een chatvervolgvraag wordt getypte tekst via de owner-controlled answer-helper
   het antwoord, niet een tweede parallelle request. Ook ná transcriptie wint een intijd getypt
-  antwoord of stop van de oudere audio. `stop`, `stop task`, `stop chat`, `stop speech control`,
-  `stop speechcontrol` en de ingestelde stopzinnen moeten ook tijdens een request of vervolgbeurt
-  meteen de chat stoppen; `stop_all` leegt beide wachtrijen en de monotone stop-epoch verhindert
-  oude responses.
+  antwoord of stop van de oudere audio. `stop`, `stop task`, `stop chat`, `stop voice control`,
+  `stop voicecontrol` (en de oude `stop speech control`/`stop speechcontrol`) en de ingestelde stopzinnen
+  moeten ook tijdens een request of vervolgbeurt meteen de chat stoppen; `stop_all` leegt beide wachtrijen
+  en de monotone stop-epoch verhindert oude responses.
 - Elke opname heeft een `CaptureKind`; dicteer-, agent- en chat-hotkeys mogen alleen hun eigen
   sessie afronden. Een globale stop annuleert een chatopname in plaats van zijn epoch te verversen.
   Read-aloud/start spraak wordt geweigerd tijdens een vraag en de antwoordrecorder gooit audio weg
@@ -211,6 +227,26 @@ Instructies voor coding agents die aan dit project werken (SpeechControl: Rust/e
   chatworker draait, er berichten in de wachtrij staan of een spraakbericht wordt opgenomen.
 - Test request-opbouw, history en webparsers zonder paid API-calls. Een live DuckDuckGo-test mag
   zonder Mistral-credits; een live Mistral-chat/roleplay-test niet stilletjes claimen als gedraaid.
+
+## Productnaam en wake-zin
+
+- De zichtbare productnaam is `Voice Control` (sinds de hernoeming van `Speech Control`), nooit `Screen Control`.
+  Gebruik `branding::DISPLAY_NAME` voor venstertitel, Windows-metadata en nieuwe zichtbare teksten; werk ook de
+  agentprompt en hulivensters bij. Houd eframe's `app_name` op `branding::STORAGE_APP_ID`: een zichtbare naam met
+  spaties maakt anders een nieuwe AppData-map. De venstertitel wordt onafhankelijk via `win::TITLE` gezet.
+- Technische identifiers blijven bewust `speechcontrol`/`SpeechControl`: Cargo-package en exe, release-asset
+  en repository-URL's, `%APPDATA%\SpeechControl`, updatebestanden en de bestaande Windows-Run-sleutel.
+  Wijzig die niet zonder expliciete migratie voor settings, autostart en updater.
+  `ScreenControl` mag alleen in migratieroutines voor heel oude configs blijven staan.
+- De standaardwake is `start voice control` (`branding::DEFAULT_WAKE_PHRASE`), met `hey voice control`
+  (`branding::HEY_WAKE_PHRASE`) als ingebouwde extra variant via `wake::heard`, alleen wanneer
+  `branding::is_standard_wake_phrase` de ingestelde zin als standaard herkent (huidig, `PREVIOUS_WAKE_PHRASE`
+  of `LEGACY_WAKE_PHRASE`); een zelf ingestelde wake-zin krijgt deze variant niet. De compacte wake-matcher
+  accepteert beide spatiesvarianten. Configversie 7 migreert de oude standaard wake-zinnen
+  (`start speech control`, `start speechcontrol`) en het oude standaard stopwoord (`stop speech control`)
+  naar de nieuwe namen; aangepaste zinnen blijven ongemoeid. De oude stopzinnen blijven daarnaast als
+  ingebouwde phrases geldig (`STOP_AGENT`, `talk::is_recording_stop`), zodat een stop na de hernoeming nooit
+  mist. Test default, migratie en beide herkenningsvormen.
 
 ## Gekozen stem zonder stille providerwissel
 

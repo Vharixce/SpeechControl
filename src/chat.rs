@@ -18,7 +18,7 @@ const MAX_QUERY_CHARS: usize = 1_000;
 /// Serialiseer opslag en wissen zodat een oude snapshot geen gewist bestand terugzet.
 static CHAT_IO_LOCK: Mutex<()> = Mutex::new(());
 
-const SYSTEM_PROMPT: &str = "You are SpeechControl's conversational assistant. Have a natural back-and-forth conversation in the user's language. \
+const SYSTEM_PROMPT: &str = "You are Voice Control's conversational assistant. Have a natural back-and-forth conversation in the user's language. \
 Help with questions, explanations, writing, planning and creative roleplay. For roleplay, participate in the requested persona and story, \
 stay consistent, and make clear when you are speaking as a character if that avoids confusion. Do not claim to be human. \
 Do not perform or claim to perform actions on the PC; the separate Agent handles those. Keep answers conversational and not overly long unless asked. \
@@ -101,7 +101,7 @@ impl History {
                         Some(format!("Could not read chat history ({e}); preserved it as {}", backup.display())),
                     ),
                     Err(rename_error) => {
-                        eprintln!("SpeechControl: could not preserve corrupt chat history: {rename_error}");
+                        eprintln!("Voice Control: could not preserve corrupt chat history: {rename_error}");
                         (
                             Self { messages: Vec::new(), readable: false },
                             Some(format!("Could not read chat history ({e}) and could not preserve the file: {rename_error}. Clear chat before saving new messages.")),

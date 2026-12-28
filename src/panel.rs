@@ -94,7 +94,7 @@ unsafe fn run(shared: Arc<Shared>, tx: Sender<Cmd>) {
         wc.lpszClassName = class.as_ptr();
         wc.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
         RegisterClassW(&wc);
-        let title = wide("SpeechControl status");
+        let title = wide("Voice Control status");
         let through = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         let hwnd = CreateWindowExW(
             through,
@@ -381,7 +381,7 @@ mod tests {
         let sh = Arc::new(Shared::default());
         let (tx, _rx) = crossbeam_channel::unbounded();
         start(sh.clone(), tx);
-        let title = wide("SpeechControl status");
+        let title = wide("Voice Control status");
         let class = wide("SpeechControlPanel");
         let find = || unsafe { FindWindowW(class.as_ptr(), title.as_ptr()) };
         let t = Instant::now();

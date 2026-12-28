@@ -3,6 +3,11 @@
 
 use std::process::Command;
 
+// Only DISPLAY_NAME is used here; the wake constants belong to the application.
+#[allow(dead_code)]
+#[path = "src/branding.rs"]
+mod branding;
+
 fn git(args: &[&str]) -> Option<String> {
     let output = Command::new("git").args(args).output().ok()?;
     if !output.status.success() {
@@ -49,8 +54,8 @@ fn main() {
 
     let mut res = winresource::WindowsResource::new();
     res.set_icon_with_id("assets/icon.ico", "1");
-    res.set("ProductName", "SpeechControl");
-    res.set("FileDescription", "SpeechControl");
+    res.set("ProductName", branding::DISPLAY_NAME);
+    res.set("FileDescription", branding::DISPLAY_NAME);
     res.set("ProductVersion", &version);
     res.set("FileVersion", &version);
     res.compile()

@@ -1,5 +1,5 @@
 //! Always listening: terwijl het programma niets doet, luistert het continu naar de wake-zin
-//! (standaard "start speechcontrol") en start dan het dicteren, alsof je de sneltoets indrukt.
+//! (standaard "start voice control") en start dan het dicteren, alsof je de sneltoets indrukt.
 //! Elk spraaksegment gaat daarvoor naar de ingestelde spraakprovider (kost API-tegoed).
 
 use crate::audio::{self, Recorder, SAMPLE_RATE};
@@ -21,9 +21,11 @@ pub fn start(shared: Arc<Shared>, cmd_tx: Sender<Cmd>) {
 }
 
 /// Staat de wake-zin in de herkende tekst? Hoofdletters en leestekens maken niet uit
-/// ("start speech control" en "start speechcontrol" zijn allebei goed), maar de zin moet
-/// op een woordgrens beginnen (na eventueel een vulwoord zoals "hey"): "restart speechcontrol"
-/// of "I start SpeechControl now" mogen dus geen vals alarm geven.
+/// ("start voice control" en "start voicecontrol" zijn allebei goed), maar de zin moet
+/// op een woordgrens beginnen (na eventueel een vulwoord zoals "hey"): "restart voicecontrol"
+/// of "I start Voice Control now" mogen dus geen vals alarm geven. Bij de standaardzin
+/// werkt "hey voice control" als ingebouwde extra variant mee; een zelf ingestelde
+/// wake-zin blijft exact zoals ingesteld.
 pub fn heard(text: &str, phrase: &str) -> bool {
     let compact = |s: &str| -> String { s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect() };
     let tokens: Vec<String> = tokenize(text).into_iter().map(|t| compact(&t.2)).filter(|t| !t.is_empty()).collect();
@@ -32,19 +34,22 @@ pub fn heard(text: &str, phrase: &str) -> bool {
     while lead_run < tokens.len() && lead.contains(&tokens[lead_run].as_str()) {
         lead_run += 1;
     }
-    alternatives(phrase).iter().any(|w| {
-        let p = w.concat();
+    let mut patterns: Vec<String> = alternatives(phrase).iter().map(|w| w.concat()).collect();
+    if crate::branding::is_standard_wake_phrase(phrase) {
+        patterns.push(compact(crate::branding::HEY_WAKE_PHRASE));
+    }
+    patterns.iter().any(|p| {
         if p.is_empty() {
             return false;
         }
         // Probeer elke start binnen de voorste vulwoorden: de wake-zin mag zelf ook met zo'n
         // woord beginnen ("hello computer" als wake-zin moet werken). Starts midden in de zin
-        // proberen we bewust niet (geen vals alarm bij "I start SpeechControl now").
+        // proberen we bewust niet (geen vals alarm bij "I start Voice Control now").
         for start in 0..=lead_run {
             let mut acc = String::new();
             for t in &tokens[start..] {
                 acc.push_str(t);
-                if acc == p {
+                if acc == *p {
                     return true;
                 }
                 if acc.len() >= p.len() {
@@ -180,20 +185,34 @@ mod tests {
 
     #[test]
     fn wake_phrase_matching() {
-        assert!(heard("Start SpeechControl.", "start speechcontrol"));
-        assert!(heard("start speech control", "start speechcontrol"));
-        assert!(heard("hello, start speechcontrol please", "start speechcontrol"));
-        assert!(heard("hey start speechcontrol", "start speechcontrol"));
-        assert!(heard("start listening", "start speechcontrol, start listening"));
+        assert!(heard("Start Voice Control.", crate::branding::DEFAULT_WAKE_PHRASE));
+        assert!(heard("start voicecontrol", crate::branding::DEFAULT_WAKE_PHRASE), "the compact spoken variant keeps working");
+        assert!(heard("Start VoiceControl.", crate::branding::DEFAULT_WAKE_PHRASE));
+        assert!(heard("hello, start voicecontrol please", "start voicecontrol"));
+        assert!(heard("hey start voicecontrol", "start voicecontrol"));
+        assert!(heard("start listening", "start voicecontrol, start listening"));
+        // "hey voice control" werkt als ingebouwde variant naast de standaardzin
+        assert!(heard("hey voice control", crate::branding::DEFAULT_WAKE_PHRASE));
+        assert!(heard("Hey VoiceControl!", crate::branding::DEFAULT_WAKE_PHRASE));
+        assert!(heard("okay, hey voice control", crate::branding::DEFAULT_WAKE_PHRASE));
+        // Ook de standaardzinnen van vóór de hernoeming krijgen de hey-variant (tot de migratie)
+        assert!(heard("hey voice control", crate::branding::PREVIOUS_WAKE_PHRASE));
+        assert!(heard("hey voice control", crate::branding::LEGACY_WAKE_PHRASE));
+        assert!(!heard("hey voice control", "start listening"), "een eigen wake-zin blijft ongemoeid");
+        assert!(!heard("voice control", crate::branding::DEFAULT_WAKE_PHRASE), "alleen de productnaam wekt niet");
+        assert!(!heard("I hey voice control now", crate::branding::DEFAULT_WAKE_PHRASE));
+        // De oude productnaam wekt na de hernoeming niet meer
+        assert!(!heard("start speech control", crate::branding::DEFAULT_WAKE_PHRASE));
+        assert!(!heard("hey speech control", crate::branding::DEFAULT_WAKE_PHRASE));
         // De wake-zin mag zelf met een vulwoord beginnen
         assert!(heard("hello computer", "hello computer"));
-        assert!(heard("computer, start speechcontrol", "start speechcontrol"));
-        assert!(!heard("start something else", "start speechcontrol"));
-        assert!(!heard("speechcontrol", "start speechcontrol"));
-        assert!(!heard("", "start speechcontrol"));
+        assert!(heard("computer, start voicecontrol", "start voicecontrol"));
+        assert!(!heard("start something else", "start voicecontrol"));
+        assert!(!heard("voicecontrol", "start voicecontrol"));
+        assert!(!heard("", "start voicecontrol"));
         // Geen vals alarm midden in een zin of aan een woord vastgeplakt.
-        assert!(!heard("restart speechcontrol", "start speechcontrol"));
-        assert!(!heard("I start SpeechControl now", "start speechcontrol"));
-        assert!(!heard("I start listening to music", "start speechcontrol, start listening"));
+        assert!(!heard("restart voicecontrol", "start voicecontrol"));
+        assert!(!heard("I start Voice Control now", "start voicecontrol"));
+        assert!(!heard("I start listening to music", "start voicecontrol, start listening"));
     }
 }

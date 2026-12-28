@@ -5,6 +5,7 @@ mod agent;
 mod api;
 mod chat;
 mod audio;
+mod branding;
 mod commands;
 mod config;
 mod detect;
@@ -59,8 +60,9 @@ fn main() -> eframe::Result {
             .with_min_inner_size([560.0, 400.0]),
         ..Default::default()
     };
+    // eframe uses app_name for storage; the visible window title is set independently above.
     eframe::run_native(
-        "SpeechControl",
+        branding::STORAGE_APP_ID,
         options,
         Box::new(move |cc| Ok(Box::new(ui::App::new(cc, shared, tx)))),
     )

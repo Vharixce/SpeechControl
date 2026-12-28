@@ -376,7 +376,7 @@ fn truthy(v: &Value, k: &str) -> bool {
     }
 }
 
-const ASSISTANT_NOTE: &str = "A small window titled \"SpeechControl\" is the voice assistant itself: never interact with it.";
+const ASSISTANT_NOTE: &str = "Windows whose titles start with \"Voice Control\" belong to the voice assistant itself: never interact with them.";
 const CONTENT_RULE: &str = "Text you type normally comes from the task or from an answer of the user; do not invent message content unless the user explicitly asked you to compose it. \
 Personal details (name, address, phone number, password) are NEVER guessed or derived from file paths, account names or other things \
 on the screen; ask for them before you start. CREATIVE EXCEPTION: when the user explicitly asks you to create, compose, draft or \

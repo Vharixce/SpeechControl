@@ -246,7 +246,7 @@ impl App {
         std::thread::spawn(move || {
             let outcome = update::check_for_update().and_then(|check| {
                 if check.available && download {
-                    *stage.lock().unwrap() = format!("Downloading SpeechControl {}...", check.release.version);
+                    *stage.lock().unwrap() = format!("Downloading Voice Control {}...", check.release.version);
                     update::download_update(&check.release).map(update::UpdateResult::Downloaded)
                 } else {
                     Ok(update::UpdateResult::Checked(check))
@@ -254,10 +254,10 @@ impl App {
             });
             match &outcome {
                 Ok(update::UpdateResult::Checked(check)) if check.available => {
-                    shared.log(format!("Update available: SpeechControl {}", check.release.version));
+                    shared.log(format!("Update available: Voice Control {}", check.release.version));
                 }
                 Ok(update::UpdateResult::Downloaded(downloaded)) => {
-                    shared.log(format!("Update downloaded and verified: SpeechControl {}", downloaded.release.version));
+                    shared.log(format!("Update downloaded and verified: Voice Control {}", downloaded.release.version));
                 }
                 Err(error) => shared.log(format!("Update failed: {error}")),
                 _ => {}
@@ -275,7 +275,7 @@ impl App {
         }
         self.update_busy.store(true, Ordering::Relaxed);
         *self.update_result.lock().unwrap() = None;
-        *self.update_stage.lock().unwrap() = format!("Downloading SpeechControl {}...", release.version);
+        *self.update_stage.lock().unwrap() = format!("Downloading Voice Control {}...", release.version);
         let result = self.update_result.clone();
         let busy = self.update_busy.clone();
         let stage = self.update_stage.clone();
@@ -284,10 +284,10 @@ impl App {
             let outcome = update::download_update(&release).map(update::UpdateResult::Downloaded);
             match &outcome {
                 Ok(update::UpdateResult::Checked(check)) if check.available => {
-                    shared.log(format!("Update available: SpeechControl {}", check.release.version));
+                    shared.log(format!("Update available: Voice Control {}", check.release.version));
                 }
                 Ok(update::UpdateResult::Downloaded(downloaded)) => {
-                    shared.log(format!("Update downloaded and verified: SpeechControl {}", downloaded.release.version));
+                    shared.log(format!("Update downloaded and verified: Voice Control {}", downloaded.release.version));
                 }
                 Err(error) => shared.log(format!("Update failed: {error}")),
                 _ => {}
@@ -345,7 +345,7 @@ impl App {
                 ui.spinner();
                 ui.colored_label(
                     Color32::from_rgb(230, 160, 40),
-                    if stage.is_empty() { "Updating SpeechControl..." } else { stage.as_str() },
+                    if stage.is_empty() { "Updating Voice Control..." } else { stage.as_str() },
                 );
                 if ui.small_button("Update settings").clicked() {
                     self.tab = Tab::Settings;
@@ -357,14 +357,14 @@ impl App {
         let (message, action) = match result {
             Some(Ok(update::UpdateResult::Checked(check))) if check.available => (
                 format!(
-                    "Update available: SpeechControl {} (build {})",
+                    "Update available: Voice Control {} (build {})",
                     check.release.version,
                     update::short_commit(&check.release.commit)
                 ),
                 Action::Download(check.release),
             ),
             Some(Ok(update::UpdateResult::Downloaded(downloaded))) => (
-                format!("Update downloaded and verified: SpeechControl {}.", downloaded.release.version),
+                format!("Update downloaded and verified: Voice Control {}.", downloaded.release.version),
                 Action::Install(downloaded),
             ),
             _ => return,
@@ -394,7 +394,7 @@ impl App {
         ui.separator();
         ui.heading("Updates");
         ui.label(format!(
-            "Installed: SpeechControl {} (build {})",
+            "Installed: Voice Control {} (build {})",
             update::VERSION,
             update::short_commit(update::BUILD_COMMIT)
         ));
@@ -445,13 +445,13 @@ impl App {
             Some(Ok(update::UpdateResult::Downloaded(downloaded))) => {
                 ui.colored_label(
                     Color32::LIGHT_GREEN,
-                    format!("SpeechControl {} is downloaded and verified.", downloaded.release.version),
+                    format!("Voice Control {} is downloaded and verified.", downloaded.release.version),
                 );
                 if ui.button("Install and restart").clicked() {
                     self.install_update(&downloaded);
                 }
                 ui.label(
-                    RichText::new("SpeechControl will close, replace its executable and start again. Settings stay in %APPDATA%.")
+                    RichText::new("Voice Control will close, replace its executable and start again. Settings stay in %APPDATA%.")
                         .weak(),
                 );
             }
@@ -626,7 +626,7 @@ impl App {
         let command = first_alt(&c.command_words);
         let stop_typing = first_alt(config::STOP_TYPING);
         let hint = match c.command_detection {
-            CommandDetection::Commands => format!("Say \"{write} …\" to type text literally; everything else is a command. Typing stays on until you say \"{stop_typing}\". Built-in alternatives such as \"write\" and \"schrijf\" can also ask the agent to create new content; \"type\" and your configured words stay literal. Informational questions can be answered in Chat."),
+            CommandDetection::Commands => format!("Say \"{write} …\" to type text literally; everything else is a command. Typing stays on until you say \"{stop_typing}\". Built-in alternatives such as \"write\" and \"schrijf\" can also ask the agent to create new content; \"type\" and your configured words stay literal. Informational questions and obvious chat are answered in Chat."),
             CommandDetection::Conversation => "Always conversation: speech goes to Chat, nothing is typed and no PC actions run. Stop phrases still work.".to_string(),
             _ => format!("Say \"{command} …\" for a command, or \"{write} …\" to type text literally."),
         };
@@ -680,34 +680,30 @@ impl App {
                     ui.radio_value(
                         &mut c.command_detection,
                         CommandDetection::Commands,
-                        "Everything is a command, only what you say after the write word is typed (recommended)",
+                        "Computer commands — say what you want the PC to do; obvious chat is understood as chat, literal text only after the write word (recommended)",
                     );
                     ui.radio_value(
                         &mut c.command_detection,
                         CommandDetection::Conversation,
-                        "Always conversation — send speech to Chat; no typing or PC actions (stop phrases still work)",
+                        "Chatting — everything you say goes to Chat; nothing is typed and no PC actions run (stop phrases still work)",
                     );
                     ui.radio_value(
                         &mut c.command_detection,
                         CommandDetection::Explicit,
-                        "Always text (commands only after the command word)",
+                        "Typing — type literally everything you say (commands only after the command word)",
                     );
-                    ui.radio_value(
-                        &mut c.command_detection,
-                        CommandDetection::Phrases,
-                        "Text, but recognise command phrases anywhere",
-                    );
-                    ui.radio_value(
-                        &mut c.command_detection,
-                        CommandDetection::Ai,
-                        "Text, and AI decides if a command phrase was meant as a command",
-                    );
+                    if matches!(c.command_detection, CommandDetection::Phrases | CommandDetection::Ai) {
+                        ui.label(
+                            RichText::new("This older mode is no longer offered in the list; choose one of the three modes above.")
+                                .weak(),
+                        );
+                    }
                 });
                 ui.end_row();
                 ui.label("");
                 ui.add_enabled(
                     c.command_detection == CommandDetection::Commands,
-                    egui::Checkbox::new(&mut c.chat_questions, "Informational questions → answer in Chat instead of PC actions"),
+                    egui::Checkbox::new(&mut c.chat_questions, "Informational questions and obvious chat → answer in Chat instead of PC actions"),
                 );
                 ui.end_row();
                 ui.label("");
@@ -727,7 +723,7 @@ impl App {
                          say is treated as a command and never typed: just say what you want, like \"press enter\", \"scroll down\", \
                          \"open Discord\" or \"select everything and remove it\". \"{write} see you soon and then press enter\" types the \
                          words and presses Enter. While typing is on, clear commands like \"press enter\" still run; say \"{stop_typing}\" \
-                         first to use AI clicks or agent tasks. Informational questions can go to Chat; explicit commands and \"hey computer\" \
+                         first to use AI clicks or agent tasks. Informational questions and obvious chat go to Chat; explicit commands and \"hey computer\" \
                          remain PC actions."
                     ),
                     CommandDetection::Conversation => (
@@ -751,7 +747,7 @@ impl App {
             ui.label(
                 RichText::new(
                     "Point the mouse at a text field in any program and press the hotkey. If the mouse is over \
-                     SpeechControl itself (e.g. you clicked the big button), the text goes to the last active window.",
+                     Voice Control itself (e.g. you clicked the big button), the text goes to the last active window.",
                 )
                 .weak(),
             );
@@ -880,7 +876,7 @@ impl App {
             }
         });
         ui.label(
-            RichText::new("Voice messages are sent after the configured silence. Continuous voice chat has no turn limit; say ‘stop’, ‘stop task’, ‘stop chat’, ‘stop speech control’ or ‘stop speechcontrol’ to end the conversation.")
+            RichText::new("Voice messages are sent after the configured silence. Continuous voice chat has no turn limit; say ‘stop’, ‘stop task’, ‘stop chat’ or ‘stop voice control’ to end the conversation.")
                 .weak(),
         );
         if self.shared.chat_busy() {
@@ -1295,11 +1291,11 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut c.wake_phrase).desired_width(200.0));
                 ui.label(RichText::new("(comma = alternatives)").weak());
             });
-            ui.checkbox(&mut c.start_with_windows, "Start SpeechControl with Windows");
+            ui.checkbox(&mut c.start_with_windows, "Start Voice Control with Windows");
             ui.label(
                 RichText::new(
-                    "While SpeechControl is running and you are not dictating, it listens for the wake phrase \
-                     (default \"start speechcontrol\") and then starts dictation, like pressing the hotkey. Every pause is sent \
+                    "While Voice Control is running and you are not dictating, it listens for the wake phrase \
+                     (default \"start voice control\"; \"hey voice control\" works too as a built-in alternative) and then starts dictation, like pressing the hotkey. Every pause is sent \
                      to your speech provider for recognition, so this uses API credits and audio leaves your PC. With \
                      \"Start with Windows\" the program runs all the time, so the phrase always works.",
                 )
@@ -1372,7 +1368,7 @@ impl App {
         ui.checkbox(&mut c.mute_while_talking, "Ignore the microphone while the AI talks")
             .on_hover_text("Protects separate answer and chat recorders from speaker echo. Normal dictation can override this with the headphone barge-in option below.");
         ui.checkbox(&mut c.dictation_barge_in, "Let voice input interrupt AI speech (use with headphones)")
-            .on_hover_text("Your voice immediately silences the AI so you can say stop task or stop speechcontrol. Disable this with speakers to avoid hearing and recognizing the AI's own voice.");
+            .on_hover_text("Your voice immediately silences the AI so you can say stop task or stop voice control. Disable this with speakers to avoid hearing and recognizing the AI's own voice.");
         ui.checkbox(&mut c.status_panel, "Show a small status panel on the screen with the mouse (busy / waiting for you / ready; questions always appear)");
         ui.add_enabled(c.status_panel, egui::Checkbox::new(&mut c.status_always, "Keep it visible (small) while it is ready for the next task"));
         ui.label(RichText::new("The voice is the one from the Read aloud tab.").weak());
@@ -1465,7 +1461,7 @@ impl App {
             RichText::new(if self.cfg.save_screenshots {
                 format!("Saved in {}", history::history_dir().display())
             } else {
-                "Off: screenshots are only kept in memory and are gone when you close SpeechControl.".to_string()
+                "Off: screenshots are only kept in memory and are gone when you close Voice Control.".to_string()
             })
             .weak(),
         );

@@ -405,7 +405,7 @@ fn wait_for_parent(pid: u32) -> Result<(), String> {
             return Ok(());
         }
         return Err(format!(
-            "Cannot wait for SpeechControl to close (Windows error {error})"
+            "Cannot wait for Voice Control to close (Windows error {error})"
         ));
     }
     let result = unsafe { WaitForSingleObject(handle, 60_000) };
@@ -418,13 +418,13 @@ fn wait_for_parent(pid: u32) -> Result<(), String> {
     match result {
         WAIT_OBJECT_0 => Ok(()),
         WAIT_TIMEOUT => Err(
-            "SpeechControl did not close within 60 seconds; the update was not installed".into(),
+            "Voice Control did not close within 60 seconds; the update was not installed".into(),
         ),
         WAIT_FAILED => Err(format!(
-            "Waiting for SpeechControl failed (Windows error {error})"
+            "Waiting for Voice Control failed (Windows error {error})"
         )),
         _ => Err(format!(
-            "Waiting for SpeechControl returned an unexpected result ({result})"
+            "Waiting for Voice Control returned an unexpected result ({result})"
         )),
     }
 }
@@ -480,7 +480,7 @@ fn apply_update(pid: u32, target: &Path) -> Result<(), String> {
     if source == target {
         Command::new(target)
             .spawn()
-            .map_err(|e| format!("Cannot restart SpeechControl: {e}"))?;
+            .map_err(|e| format!("Cannot restart Voice Control: {e}"))?;
         return Ok(());
     }
     let backup = replace_with_backup(&source, target)?;
@@ -500,10 +500,10 @@ fn apply_update(pid: u32, target: &Path) -> Result<(), String> {
             let restore = restore_backup(target, backup);
             match restore {
                 Ok(()) => Err(format!(
-                    "Cannot start the updated SpeechControl; the old version was restored: {e}"
+                    "Cannot start the updated Voice Control; the old version was restored: {e}"
                 )),
                 Err(restore_error) => Err(format!(
-                    "Cannot start the updated SpeechControl: {e}; {restore_error}"
+                    "Cannot start the updated Voice Control: {e}; {restore_error}"
                 )),
             }
         }
@@ -511,11 +511,11 @@ fn apply_update(pid: u32, target: &Path) -> Result<(), String> {
 }
 
 fn show_error(message: &str) {
-    let text: Vec<u16> = format!("SpeechControl update failed:\n\n{message}")
+    let text: Vec<u16> = format!("Voice Control update failed:\n\n{message}")
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let caption: Vec<u16> = "SpeechControl\0".encode_utf16().collect();
+    let caption: Vec<u16> = "Voice Control\0".encode_utf16().collect();
     unsafe {
         MessageBoxW(
             std::ptr::null_mut(),

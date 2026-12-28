@@ -32,7 +32,7 @@ pub fn clear_placed() {
 /// Zorg dat het juiste tekstveld de focus heeft.
 /// UnderMouse: klik in het veld onder de muis, maar alleen als de muis verplaatst is
 /// of een ander venster actief is (zodat doortypen op dezelfde plek de cursor niet verzet).
-/// Staat de muis boven SpeechControl zelf, dan gaat de tekst naar het laatst actieve venster.
+/// Staat de muis boven Voice Control zelf, dan gaat de tekst naar het laatst actieve venster.
 pub fn focus_target(target: InsertTarget) -> Result<(), String> {
     win::wait_modifiers_released();
     let placed = *PLACED.lock().unwrap() == Some(win::cursor_pos());

@@ -1,5 +1,6 @@
 //! Instellingen: worden als JSON opgeslagen in %APPDATA%\SpeechControl\config.json
 
+use crate::branding::{DEFAULT_STOP_WORD, DEFAULT_WAKE_PHRASE, LEGACY_WAKE_PHRASE, PREVIOUS_STOP_WORD, PREVIOUS_WAKE_PHRASE};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -7,7 +8,8 @@ use std::path::PathBuf;
 pub const STOP_TYPING: &str = "stop typing, stop met typen";
 
 /// Deze zinnen stoppen de agent meteen, ook tijdens een vraag of een volle wachtrij.
-pub const STOP_AGENT: &str = "stop task, stop the task, stop agent, stop the agent, stop de taak, stop de agent, stop speech control, stop speechcontrol, stop chat";
+/// Beide productnamen blijven geldig, zodat een stop na een hernoeming nooit mist.
+pub const STOP_AGENT: &str = "stop task, stop the task, stop agent, stop the agent, stop de taak, stop de agent, stop speech control, stop speechcontrol, stop voice control, stop voicecontrol, stop chat";
 
 /// Hoeveel de AI hardop zegt.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -156,11 +158,11 @@ pub struct Config {
     pub hotkey_read: String,
     pub beeps: bool,
     pub always_on_top: bool,
-    /// Continu luisteren naar de wake-zin (bijv. "start speechcontrol") en dan starten met dicteren.
+    /// Continu luisteren naar de wake-zin (bijv. "start voice control") en dan starten met dicteren.
     pub always_listening: bool,
     /// De zin die het dicteren start als `always_listening` aan staat (komma-gescheiden alternatieven).
     pub wake_phrase: String,
-    /// SpeechControl automatisch starten als Windows start (zodat de wake-zin altijd werkt).
+    /// Voice Control automatisch starten als Windows start (zodat de wake-zin altijd werkt).
     pub start_with_windows: bool,
     /// Controleer bij het opstarten en daarna periodiek de nieuwste GitHub-release.
     pub auto_update_check: bool,
@@ -276,7 +278,7 @@ pub struct Config {
     pub config_version: u32,
 }
 
-const CONFIG_VERSION: u32 = 5;
+const CONFIG_VERSION: u32 = 7;
 
 impl Default for Config {
     fn default() -> Self {
@@ -297,7 +299,7 @@ impl Default for Config {
             beeps: true,
             always_on_top: false,
             always_listening: false,
-            wake_phrase: "start speechcontrol".into(),
+            wake_phrase: DEFAULT_WAKE_PHRASE.into(),
             start_with_windows: false,
             auto_update_check: true,
             auto_update_download: true,
@@ -310,7 +312,7 @@ impl Default for Config {
             trailing_space: false,
             send_word: "send".into(),
             send_keys: "enter".into(),
-            stop_word: "stop speech control".into(),
+            stop_word: DEFAULT_STOP_WORD.into(),
             command_words: "command, commando".into(),
             write_words: "type".into(),
             command_detection: CommandDetection::Commands,
@@ -445,6 +447,19 @@ impl Config {
             // De oude standen typten alles wat ze niet als commando kenden ("press enter", "open Discord").
             self.command_detection = CommandDetection::Commands;
         }
+        if self.config_version < 6 && self.wake_phrase.trim().eq_ignore_ascii_case(LEGACY_WAKE_PHRASE) {
+            self.wake_phrase = DEFAULT_WAKE_PHRASE.into();
+        }
+        if self.config_version < 7 {
+            // Hernoemd van Speech Control naar Voice Control: de oude standaard wake-zin en
+            // het oude standaard stopwoord migreren mee; zelf ingestelde zinnen blijven ongemoeid.
+            if self.wake_phrase.trim().eq_ignore_ascii_case(PREVIOUS_WAKE_PHRASE) {
+                self.wake_phrase = DEFAULT_WAKE_PHRASE.into();
+            }
+            if self.stop_word.trim().eq_ignore_ascii_case(PREVIOUS_STOP_WORD) {
+                self.stop_word = DEFAULT_STOP_WORD.into();
+            }
+        }
         // Paden naar voorbeeldplaatjes uit de tijd dat de map nog SpraakTool/ScreenControl heette.
         for c in &mut self.commands {
             for st in &mut c.steps {
@@ -554,9 +569,55 @@ mod tests {
         let cfg: Config = serde_json::from_str("{}").unwrap();
         assert!(cfg.chat_questions);
         assert_eq!(cfg.chat_silence_s, 1.2);
+        assert_eq!(cfg.wake_phrase, crate::branding::DEFAULT_WAKE_PHRASE);
         assert!(cfg.dictation_barge_in);
         assert!(cfg.stt_context().iter().any(|word| word == "stop chat"));
         assert_eq!(cfg.command_detection, CommandDetection::Commands);
+    }
+
+    #[test]
+    fn legacy_default_wake_phrase_migrates_without_changing_custom_phrases() {
+        let mut legacy = Config {
+            config_version: 5,
+            wake_phrase: crate::branding::LEGACY_WAKE_PHRASE.into(),
+            ..Config::default()
+        };
+        legacy.migrate();
+        assert_eq!(legacy.wake_phrase, crate::branding::DEFAULT_WAKE_PHRASE);
+
+        let mut custom = Config {
+            config_version: 5,
+            wake_phrase: "start listening".into(),
+            ..Config::default()
+        };
+        custom.migrate();
+        assert_eq!(custom.wake_phrase, "start listening");
+    }
+
+    #[test]
+    fn rename_migrates_previous_default_wake_and_stop_word_only() {
+        // Config van vóór de hernoeming naar Voice Control (versie 6, oude standaardzinnen).
+        let mut old = Config {
+            config_version: 6,
+            wake_phrase: crate::branding::PREVIOUS_WAKE_PHRASE.into(),
+            stop_word: crate::branding::PREVIOUS_STOP_WORD.into(),
+            ..Config::default()
+        };
+        old.migrate();
+        assert_eq!(old.wake_phrase, crate::branding::DEFAULT_WAKE_PHRASE);
+        assert_eq!(old.stop_word, crate::branding::DEFAULT_STOP_WORD);
+        assert_eq!(old.config_version, CONFIG_VERSION);
+
+        // Zelf ingestelde zinnen blijven exact zoals ze waren.
+        let mut custom = Config {
+            config_version: 6,
+            wake_phrase: "start listening".into(),
+            stop_word: "stop dictating".into(),
+            ..Config::default()
+        };
+        custom.migrate();
+        assert_eq!(custom.wake_phrase, "start listening");
+        assert_eq!(custom.stop_word, "stop dictating");
     }
 
     #[test]

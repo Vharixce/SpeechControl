@@ -64,7 +64,7 @@ unsafe fn run() {
         wc.hInstance = hinst;
         wc.lpszClassName = class.as_ptr();
         RegisterClassW(&wc);
-        let title = wide("SpeechControl overlay");
+        let title = wide("Voice Control overlay");
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class.as_ptr(),

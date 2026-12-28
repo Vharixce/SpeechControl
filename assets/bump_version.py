@@ -1,4 +1,4 @@
-"""Bump SpeechControl once per completed task: 1.1 -> 1.2 ... -> 1.9 -> 2.0.
+"""Bump Voice Control once per completed task: 1.1 -> 1.2 ... -> 1.9 -> 2.0.
 
 python assets/bump_version.py           # increment Cargo.toml and Cargo.lock
 python assets/bump_version.py --set 1.1 # set an exact public major.minor version
@@ -22,7 +22,7 @@ def parse_version(value):
         raise ValueError(f"Expected major.minor or major.minor.patch, got {value!r}")
     major, minor, patch = map(int, parts)
     if patch != 0:
-        raise ValueError("SpeechControl uses major.minor.0 in Cargo; the patch part must be 0")
+        raise ValueError("Voice Control uses major.minor.0 in Cargo; the patch part must be 0")
     return major, minor, patch
 
 
@@ -121,7 +121,7 @@ def main():
         CARGO_TOML.write_bytes(original_toml)
         CARGO_LOCK.write_bytes(original_lock)
         raise
-    print(f"SpeechControl {current} -> {updated} (public version {display_version(updated)})")
+    print(f"Voice Control {current} -> {updated} (public version {display_version(updated)})")
 
 
 if __name__ == "__main__":
