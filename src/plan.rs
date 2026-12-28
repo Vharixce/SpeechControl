@@ -349,6 +349,34 @@ pub fn conversation(text: &str, cfg: &Config) -> Vec<Piece> {
     if text.is_empty() { Vec::new() } else { vec![Piece::Chat(text.to_string())] }
 }
 
+/// Mag dit losse spraakstuk tijdens een "After recording"-opname meteen worden uitgevoerd?
+/// Alleen wat zonder AI zeker een opdracht is: toetsen, verstuur-/stopwoord, scrollen, klikken,
+/// eigen macro's, en alles na het commandowoord of "hey computer". Gewone tekst en alles waar
+/// het intentmodel over moet oordelen blijft in de buffer voor de nauwkeurige eindtranscriptie.
+pub fn live_command(text: &str, cfg: &Config) -> bool {
+    let actionable = |p: &Piece| !matches!(p, Piece::Text(_) | Piece::Unknown(_) | Piece::Ignored(_) | Piece::Chat(_));
+    match cfg.command_detection {
+        CommandDetection::Conversation => false,
+        CommandDetection::Explicit => {
+            let (pieces, carry) = crate::commands::parse_from(text, cfg, Carry::None);
+            carry == Carry::None && pieces.first().is_some_and(actionable)
+        }
+        CommandDetection::Commands => {
+            let c = Ctx::new(text, cfg);
+            let i = c.skip_filler(0);
+            if i >= c.tok.len() {
+                return false;
+            }
+            let prefixed = alternatives(&cfg.command_words)
+                .iter()
+                .chain(c.trig.iter().filter(|(_, k)| matches!(k, Kind::AgentPrefix)).map(|(w, _)| w))
+                .any(|w| words_at(&c.tok, i, w) && i + w.len() < c.tok.len());
+            prefixed
+                || matches!(c.sequence(i, false), Some((p, Carry::None)) if !p.is_empty() && p.iter().all(actionable))
+        }
+    }
+}
+
 /// Ontleed een stuk herkende tekst. `writing`: tekst die net (hooguit een paar tellen geleden) gedicteerd is.
 pub fn parse(text: &str, cfg: &Config, carry: Carry, writing: Option<&str>, ask: &mut Ask) -> (Vec<Piece>, Carry) {
     if cfg.command_detection == CommandDetection::Conversation {
@@ -797,6 +825,28 @@ mod tests {
 
     fn t(s: &str) -> Piece {
         Piece::Text(s.into())
+    }
+
+    #[test]
+    fn live_command_only_accepts_clear_commands() {
+        let c = cfg();
+        for said in ["Press enter.", "Okay, press enter.", "Send.", "Scroll down.", "Select everything.", "Stop dictating.", "Hey computer, open Chrome.", "Command open the settings."] {
+            assert!(live_command(said, &c), "{said}");
+        }
+        for said in ["Okay.", "Write dear John, how are you?", "I hope you are well.", "Open Chrome.", "Press enter and write hello.", "Hey computer.", "What time is it?"] {
+            assert!(!live_command(said, &c), "{said}");
+        }
+    }
+
+    #[test]
+    fn live_command_respects_the_detection_mode() {
+        let mut c = cfg();
+        c.command_detection = CommandDetection::Explicit;
+        assert!(live_command("Command press enter.", &c));
+        assert!(!live_command("Press enter.", &c), "without the command word it is text");
+        assert!(!live_command("Command", &c), "a lone command word waits for the next part");
+        c.command_detection = CommandDetection::Conversation;
+        assert!(!live_command("Press enter.", &c));
     }
     fn k(s: &str) -> Piece {
         Piece::Keys(s.into())

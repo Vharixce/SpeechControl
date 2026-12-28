@@ -43,6 +43,8 @@ pub enum Cmd {
     RefreshEpoch,
     /// Een exacte stopzin uit de aparte, snelle stop-probe.
     StopProbe { session: u64, epoch: u64, text: String, spoken_end: Instant, buffer_end: Option<usize> },
+    /// "After recording": de live probe hoorde een duidelijke opdracht in buffer[start..end].
+    LiveCommand { session: u64, epoch: u64, text: String, spoken: (Instant, Instant), buffer_start: usize, buffer_end: usize },
     /// Antwoord op een vraag van de AI via een knop of het tekstveld (leeg = overslaan).
     Answer(String),
     /// Antwoord alleen als deze vraag nog steeds actief is.
@@ -474,6 +476,9 @@ struct ProbeJob {
     buffer_end: Option<usize>,
     /// LivePause stuurt niet-stoptekst eenmalig door naar de normale worker.
     forward: bool,
+    /// After recording zonder AI-werk: zoek naar een duidelijke opdracht (sequentieel, telt niet
+    /// mee in `pending`, zodat de status gewoon "Listening" blijft).
+    commands: bool,
 }
 
 /// Praat je binnen deze tijd door na "write …", dan kan het bij dezelfde tekst horen.
@@ -487,12 +492,13 @@ struct StopProbeState {
     seg: Vec<f32>,
     voice_frames: usize,
     silence_ms: u32,
+    first_voice: Instant,
     last_voice: Instant,
 }
 
 impl StopProbeState {
     fn new(now: Instant) -> Self {
-        Self { seg: Vec::new(), voice_frames: 0, silence_ms: 0, last_voice: now }
+        Self { seg: Vec::new(), voice_frames: 0, silence_ms: 0, first_voice: now, last_voice: now }
     }
 
     fn reset(&mut self) {
@@ -502,9 +508,13 @@ impl StopProbeState {
         self.last_voice = Instant::now();
     }
 
-    fn push(&mut self, frame: &[f32], voice: bool, now: Instant) -> Option<(Vec<f32>, Instant)> {
+    /// Geeft bij een pauze na spraak (audio, spraakstart, spraakeinde).
+    fn push(&mut self, frame: &[f32], voice: bool, now: Instant) -> Option<(Vec<f32>, Instant, Instant)> {
         self.seg.extend_from_slice(frame);
         if voice {
+            if self.voice_frames == 0 {
+                self.first_voice = now;
+            }
             self.voice_frames += 1;
             self.last_voice = now;
             self.silence_ms = 0;
@@ -521,7 +531,7 @@ impl StopProbeState {
             let spoken_end = self.last_voice;
             self.voice_frames = 0;
             self.silence_ms = 0;
-            return Some((samples, spoken_end));
+            return Some((samples, self.first_voice, spoken_end));
         }
         if self.seg.len() > sr * 15 {
             self.reset();
@@ -652,6 +662,28 @@ fn batch_audio(samples: &[f32], floor: usize, gaps: &[(usize, usize)]) -> Vec<f3
 
 fn should_transcribe_batch(had_voice: bool, samples: &[f32]) -> bool {
     had_voice && !samples.is_empty()
+}
+
+fn voice_frames(samples: &[f32], threshold: f32) -> usize {
+    samples.chunks(FRAME).filter(|f| audio::rms(f) > threshold).count()
+}
+
+/// Live opdrachten in After recording: Conversation kent geen pc-opdrachten.
+fn batch_live_commands(cfg: &Config) -> bool {
+    cfg.batch_live_commands && cfg.command_detection != CommandDetection::Conversation
+}
+
+/// Knipt een live opdracht uit de append-only Batch-buffer: geeft de hoorbare audio ervóór
+/// terug (die wordt eerst getypt) en schuift de floor voorbij de opdracht, zodat de
+/// eindtranscriptie hem niet nog eens uitvoert. `None` als dat stuk al verwerkt is,
+/// bijvoorbeeld door een stop of een eerdere opdracht.
+fn split_live_command(all: &[f32], floor: &mut usize, gaps: &[(usize, usize)], start: usize, end: usize) -> Option<Vec<f32>> {
+    if start < *floor || start > end || end > all.len() {
+        return None;
+    }
+    let before = batch_audio(&all[..start], *floor, gaps);
+    advance_batch_floor(floor, all.len(), Some(end));
+    Some(before)
 }
 
 fn advance_batch_floor(floor: &mut usize, len: usize, buffer_end: Option<usize>) {
@@ -893,6 +925,32 @@ fn engine_thread(
                     }
                 }
             }
+            Some(Cmd::LiveCommand { session: id, epoch, text, spoken, buffer_start, buffer_end }) => {
+                // Een late uitslag van een al beëindigde opname wordt genegeerd: de eindtranscriptie
+                // bevatte deze opdracht dan al.
+                if let Some(s) = session.as_mut().filter(|s| s.id == id && s.mode == Mode::Batch) {
+                    if let Some(before) = split_live_command(&s.all, &mut s.all_floor, &s.all_gaps, buffer_start, buffer_end) {
+                        // Eerst de tekst van vóór de opdracht (nauwkeurig, als één stuk), dan de opdracht.
+                        // Eén output-worker houdt die volgorde vast.
+                        if voice_frames(&before, cfg.vad_threshold) >= 3 {
+                            send_wav(&shared, &out_tx, id, s.epoch.load(Ordering::SeqCst), s.capture, false, s.probe_used, None, &before, (s.seg_start, spoken.0));
+                        }
+                        let _ = out_tx.send(OutJob {
+                            session: id,
+                            epoch,
+                            kind: OutKind::Text(text),
+                            capture: CaptureKind::Dictate,
+                            stop_only: false,
+                            stop_probe: true,
+                            answer_start: None,
+                            spoken,
+                        });
+                        s.had_voice = voice_frames(&batch_audio(&s.all, s.all_floor, &s.all_gaps), cfg.vad_threshold) > 0;
+                        s.seg_start = Instant::now();
+                        shared.repaint();
+                    }
+                }
+            }
             Some(Cmd::Answer(a)) => {
                 shared.answer_current(a);
             }
@@ -1074,10 +1132,22 @@ fn auto_stop_after_silence(
 }
 
 fn process_probe_job(shared: &Arc<Shared>, cmd_tx: &Sender<Cmd>, out_tx: &Sender<OutJob>, job: ProbeJob) {
-    let ProbeJob { cfg, session, epoch, capture, stop_only, answer_start, spoken, samples, spoken_end, buffer_end, forward } = job;
+    let ProbeJob { cfg, session, epoch, capture, stop_only, answer_start, spoken, samples, spoken_end, buffer_end, forward, commands } = job;
     let result = api::transcribe(&cfg, audio::to_wav(&samples));
-    shared.pending.fetch_sub(1, Ordering::SeqCst);
+    if !commands {
+        shared.pending.fetch_sub(1, Ordering::SeqCst);
+    }
     match result {
+        Ok(text) if commands => {
+            // Stopzinnen gaan hier via dezelfde weg: tekst van vóór de stop wordt dan eerst
+            // nog getypt in plaats van met de opname weggegooid.
+            let wanted = exact_stop_piece(&text, &cfg).is_some() || plan::live_command(&text, &cfg);
+            if let (true, Some(buffer_end)) = (wanted, buffer_end) {
+                let buffer_start = buffer_end.saturating_sub(samples.len());
+                let _ = cmd_tx.send(Cmd::LiveCommand { session, epoch, text, spoken, buffer_start, buffer_end });
+            }
+        }
+        Err(e) if commands => shared.log(format!("Live command check failed: {e}")),
         Ok(text) => {
             let is_stop = probe_phrase(&text, &cfg) && exact_stop_piece(&text, &cfg).is_some();
             if is_stop {
@@ -1102,7 +1172,8 @@ fn process_probe_job(shared: &Arc<Shared>, cmd_tx: &Sender<Cmd>, out_tx: &Sender
     }
 }
 
-/// LivePause blijft op volgorde; Batch-probes mogen parallel draaien omdat alleen stops terugkomen.
+/// LivePause en de live opdrachten van After recording blijven op volgorde; Batch-stopprobes
+/// tijdens AI-werk mogen parallel draaien omdat alleen stops terugkomen.
 fn live_probe_worker(shared: Arc<Shared>, rx: Receiver<ProbeJob>, cmd_tx: Sender<Cmd>, out_tx: Sender<OutJob>) {
     for job in rx {
         process_probe_job(&shared, &cmd_tx, &out_tx, job);
@@ -1110,9 +1181,12 @@ fn live_probe_worker(shared: Arc<Shared>, rx: Receiver<ProbeJob>, cmd_tx: Sender
 }
 
 fn spawn_stop_probe(shared: &Arc<Shared>, cmd_tx: &Sender<Cmd>, out_tx: &Sender<OutJob>, live_tx: &Sender<ProbeJob>, job: ProbeJob) {
-    shared.pending.fetch_add(1, Ordering::SeqCst);
-    if job.forward {
-        if live_tx.send(job).is_err() {
+    let counted = !job.commands;
+    if counted {
+        shared.pending.fetch_add(1, Ordering::SeqCst);
+    }
+    if job.forward || job.commands {
+        if live_tx.send(job).is_err() && counted {
             shared.pending.fetch_sub(1, Ordering::SeqCst);
         }
         return;
@@ -1153,6 +1227,7 @@ fn send_live_segment(
                 spoken_end: meta.last_voice,
                 buffer_end: None,
                 forward: true,
+                commands: false,
             },
         );
     } else {
@@ -1189,9 +1264,11 @@ fn process_audio(shared: &Arc<Shared>, cfg: &Config, s: &mut Session, out_tx: &S
         s.frame_buf.fill(0.0);
     }
     let probe_enabled = s.capture == CaptureKind::Dictate && !muted && (speaking || stop_probe_active(shared));
+    // After recording zonder AI-werk: dezelfde side-buffer zoekt naar duidelijke opdrachten.
+    let command_probe = s.capture == CaptureKind::Dictate && !muted && !probe_enabled && s.mode == Mode::Batch && batch_live_commands(cfg);
     if probe_enabled {
         s.probe_used = true;
-    } else {
+    } else if !command_probe {
         s.probe.reset();
     }
     let pause_ms = if probe_enabled { cfg.pause_ms.min(PROBE_PAUSE_MS) } else { cfg.pause_ms };
@@ -1291,8 +1368,8 @@ fn process_audio(shared: &Arc<Shared>, cfg: &Config, s: &mut Session, out_tx: &S
                 }
             }
         }
-        if probe_enabled && s.mode == Mode::Batch {
-            if let Some((samples, spoken_end)) = s.probe.push(frame, voice, Instant::now()) {
+        if (probe_enabled || command_probe) && s.mode == Mode::Batch {
+            if let Some((samples, spoken_start, spoken_end)) = s.probe.push(frame, voice, Instant::now()) {
                 spawn_stop_probe(
                     shared,
                     cmd_tx,
@@ -1305,11 +1382,12 @@ fn process_audio(shared: &Arc<Shared>, cfg: &Config, s: &mut Session, out_tx: &S
                         capture: s.capture,
                         stop_only: false,
                         answer_start: None,
-                        spoken: (s.seg_start, s.last_voice),
+                        spoken: if command_probe { (spoken_start, spoken_end) } else { (s.seg_start, s.last_voice) },
                         samples,
                         spoken_end,
                         buffer_end: Some(s.all.len()),
                         forward: false,
+                        commands: command_probe,
                     },
                 );
             }
@@ -2103,6 +2181,32 @@ mod tests {
     }
 
     #[test]
+    fn live_command_split_types_earlier_audio_and_skips_the_command() {
+        let all: Vec<f32> = (0..100).map(|i| i as f32).collect();
+        let mut floor = 10;
+        let gaps = [(20, 30)];
+        let before = split_live_command(&all, &mut floor, &gaps, 60, 80).unwrap();
+        assert_eq!(before, [(10..20).collect::<Vec<_>>(), (30..60).collect()].concat().into_iter().map(|i| i as f32).collect::<Vec<_>>());
+        assert_eq!(floor, 80, "the command itself is never transcribed again");
+        assert_eq!(batch_audio(&all, floor, &gaps), (80..100).map(|i| i as f32).collect::<Vec<_>>(), "audio after the command stays");
+        assert!(split_live_command(&all, &mut floor, &gaps, 70, 90).is_none(), "already handled audio is not split again");
+        assert!(split_live_command(&all, &mut floor, &gaps, 90, 120).is_none(), "out of range");
+        assert_eq!(floor, 80);
+    }
+
+    #[test]
+    fn live_commands_follow_the_setting_and_detection_mode() {
+        let mut cfg = Config::default();
+        cfg.command_detection = CommandDetection::Commands;
+        assert!(batch_live_commands(&cfg));
+        cfg.batch_live_commands = false;
+        assert!(!batch_live_commands(&cfg));
+        cfg.batch_live_commands = true;
+        cfg.command_detection = CommandDetection::Conversation;
+        assert!(!batch_live_commands(&cfg));
+    }
+
+    #[test]
     fn stop_probe_segmentation_emits_after_a_short_pause() {
         let voice = vec![0.02; FRAME];
         let silence = vec![0.0; FRAME];
@@ -2113,7 +2217,8 @@ mod tests {
         for _ in 0..23 {
             assert!(probe.push(&silence, false, now).is_none());
         }
-        let (samples, spoken_end) = probe.push(&silence, false, now).unwrap();
+        let (samples, spoken_start, spoken_end) = probe.push(&silence, false, now).unwrap();
+        assert_eq!(spoken_start, now);
         assert_eq!(samples.len(), 26 * FRAME);
         assert_eq!(spoken_end, now);
         assert_eq!(probe.voice_frames, 0);

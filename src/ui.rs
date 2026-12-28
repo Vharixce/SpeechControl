@@ -598,6 +598,12 @@ impl App {
         let c = &mut self.cfg;
         ui.heading("Transcription mode");
         ui.radio_value(&mut c.mode, Mode::Batch, "After recording (most accurate) — type all at once when you stop");
+        if c.mode == Mode::Batch && c.command_detection != CommandDetection::Conversation {
+            ui.indent("batch_live", |ui| {
+                ui.checkbox(&mut c.batch_live_commands, "Run clear commands right away while recording")
+                    .on_hover_text("Each pause is also sent to speech-to-text (extra requests). Keys, the send and stop words, scrolling, clicks, your own voice commands and anything after the command word or \"hey computer\" run immediately; the text before them is typed first. All other speech is still transcribed in one go when you stop.");
+            });
+        }
         ui.radio_value(&mut c.mode, Mode::LivePause, "Live per pause — each part is typed when you pause");
         ui.radio_value(&mut c.mode, Mode::Realtime, "Live realtime (Mistral only) — text appears while you speak");
         if c.mode == Mode::Realtime && c.stt_provider != SttProvider::Mistral {

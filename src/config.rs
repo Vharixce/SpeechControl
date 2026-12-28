@@ -146,6 +146,8 @@ pub struct Config {
     /// Woorden/namen die vaak verkeerd verstaan worden, gescheiden door komma's.
     pub context_words: String,
     pub mode: Mode,
+    /// After recording: duidelijke opdrachten tijdens de opname meteen uitvoeren (extra STT-requests).
+    pub batch_live_commands: bool,
 
     // --- Bediening ---
     pub hotkey_dictate: String,
@@ -289,6 +291,7 @@ impl Default for Config {
             language: String::new(),
             context_words: String::new(),
             mode: Mode::LivePause,
+            batch_live_commands: true,
             hotkey_dictate: "ctrl+alt+h".into(),
             push_to_talk: false,
             hotkey_read: "ctrl+alt+j".into(),

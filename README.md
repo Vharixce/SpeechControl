@@ -21,7 +21,7 @@ The public version increases by 0.1 once per completed task: `1.1`, `1.2`, …, 
 - Point the mouse at a text field in any program, press **Ctrl+Alt+H** and speak. Press again to stop. Say "type …" and the text is typed into the field under the mouse; other sentences are commands (see below). You can change this under *Dictation → Where text goes* to "where the text cursor already is".
 - Or enable "Hold to talk": you talk while holding the hotkey.
 - Three modes (*Dictation* tab):
-  - **After recording**: the most accurate. Everything is typed in one go when you stop.
+  - **After recording**: the most accurate. Everything is typed in one go when you stop. Clear commands still run right away (option *Run clear commands right away while recording*, on by default): each pause is also checked with an extra speech-to-text request, and keys, the send and stop words, scrolling, clicks, your own voice commands and anything after the command word or "hey computer" run immediately, after the text spoken before them has been typed. Commands that need the AI to interpret them still wait until you stop.
   - **Live per pause**: each part between pauses is typed straight away.
   - **Live realtime** (Mistral only): the text appears while you speak.
 - **Send word** presses Enter. **Stop word** stops the recording and the current agent task, and clears the agent queue. You can give several alternatives separated by commas, e.g. `send, verstuur, send message`. (These and the other rare settings live under **Advanced** on the Dictation tab.) In **After recording** mode, ordinary speech is still transcribed when the recording ends, but exact stop phrases are monitored during AI work so they can cancel the task immediately.

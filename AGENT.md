@@ -62,6 +62,16 @@ Instructies voor coding agents die aan dit project werken (Voice Control: Rust/e
   en chatvervolgvragen; het oude wacht- en dempingspad blijft ongewijzigd wanneer barge-in uit staat.
   De antwoordopname behoudt een harde grens van 40 seconden zodra er voldoende spraak is, zodat
   continue ruis de luisterloop niet eindeloos openhoudt.
+- **Live opdrachten in After recording** (`batch_live_commands`, standaard aan, niet in Conversation):
+  zonder AI-werk gebruikt dezelfde side-buffer-probe elke pauze om `plan::live_command` of een exacte
+  stopzin te herkennen. Alleen lokale, zekere opdrachten tellen (toetsen, send/stop, scroll, klik,
+  macro's, commandowoord of agentprefix gevolgd door tekst); alles wat het intentmodel nodig heeft
+  blijft in de buffer. Deze probes lopen via de sequentiële `live_probe_worker` (anders kan een
+  latere opdracht een eerdere inhalen) en tellen niet mee in `pending`. `Cmd::LiveCommand` knipt met
+  `split_live_command`: eerst gaat de hoorbare audio vóór de opdracht als één Batch-stuk naar de
+  output-worker, daarna de opdrachttekst, en de floor schuift voorbij de opdracht. Een uitslag voor
+  een al beëindigde opname of van vóór de floor wordt genegeerd. Tijdens AI-werk blijft het oude
+  parallelle stop-only-pad ongewijzigd.
 - Draai bij wijzigingen hieraan minimaal `cargo test stop` en daarna de volledige `cargo test`.
 
 ## Contextuele schrijfopdrachten en alle monitoren
