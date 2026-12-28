@@ -3,8 +3,8 @@
 //!
 //! - Na het commandowoord ("command" / "commando") volgt altijd een commando.
 //! - Na het schrijfwoord ("write" / "schrijf") volgt altijd letterlijke tekst (tot het volgende commandowoord).
-//! - Overige tekst: afhankelijk van `CommandDetection` alleen tekst, herkennen aan de zinnen,
-//!   of herkennen en een AI laten beslissen of het als commando bedoeld was.
+//! - Overige tekst is letterlijke tekst in de stand "Always text" (`CommandDetection::Explicit`);
+//!   de standen Commands en Conversation routes de engine via plan.rs.
 //! - De stand "alles is een commando" (`CommandDetection::Commands`) staat in plan.rs.
 
 use crate::config::{CommandDetection, Config};
@@ -54,16 +54,6 @@ pub enum Kind {
     AiPrefix,
     /// Alles na dit woord (tot het einde) is een agent-taak.
     AgentPrefix,
-}
-
-/// Een mogelijk commando in vrije tekst, voor de AI om over te beslissen.
-#[derive(Clone, Debug)]
-pub struct Occurrence {
-    /// Byte-positie in het tekststuk.
-    pub start: usize,
-    pub end: usize,
-    /// Wat het commando doet (voor de AI).
-    pub meaning: String,
 }
 
 /// Woorden (genormaliseerd) met hun byte-posities in de originele tekst.
@@ -153,121 +143,16 @@ fn end_after(text: &str, tokens: &[(usize, usize, String)], last: usize) -> usiz
     end + rest.len() - rest.trim_start_matches(|c: char| ".,!?;:".contains(c)).len()
 }
 
-fn meaning(kind: &Kind, cfg: &Config) -> String {
-    match kind {
-        Kind::Piece(Piece::Send) => format!("send the message (presses {})", cfg.send_keys),
-        Kind::Piece(Piece::Stop) => "stop dictation".into(),
-        Kind::Piece(Piece::Command(i)) => {
-            format!("run the macro \"{}\"", cfg.commands.get(*i).map(|c| c.phrase.as_str()).unwrap_or(""))
-        }
-        Kind::AiPrefix => "click on something on the screen (the words after it describe what)".into(),
-        Kind::AgentPrefix => "let the AI agent do a task on the computer (the rest is the task)".into(),
-        _ => String::new(),
-    }
+/// Vrije tekst (niet na commando- of schrijfwoord). Alleen de stand "Always text"
+/// (Explicit) komt hier in productie bij de engine vandaan; die typt vrije tekst
+/// letterlijk. Commands en Conversation routes de engine via plan.rs.
+fn parse_free(text: &str) -> Vec<Piece> {
+    let t = text.trim();
+    if t.is_empty() { vec![] } else { vec![Piece::Text(t.to_string())] }
 }
-
-/// Zoekt commando's aan de hand van de ingestelde zinnen.
-/// `allow`: alleen commando's die op deze token-posities beginnen tellen (na het oordeel van de AI).
-fn parse_phrases(
-    text: &str,
-    cfg: &Config,
-    trig: &[Trigger],
-    allow: Option<&[usize]>,
-) -> (Vec<Piece>, Vec<Occurrence>) {
-    let tokens = tokenize(text);
-    let match_at = |i: usize| {
-        if allow.is_some_and(|a| !a.contains(&tokens[i].0)) {
-            return None;
-        }
-        trig.iter().find(|(words, _)| words_at(&tokens, i, words))
-    };
-
-    let mut out = Vec::new();
-    let mut occ = Vec::new();
-    let mut cursor = 0usize;
-    let mut i = 0usize;
-    while i < tokens.len() {
-        let Some((words, kind)) = match_at(i) else {
-            i += 1;
-            continue;
-        };
-        let before = clean_before(&text[cursor..tokens[i].0]);
-        if !before.is_empty() {
-            out.push(Piece::Text(before));
-        }
-        let n = words.len();
-        occ.push(Occurrence { start: tokens[i].0, end: tokens[i + n - 1].1, meaning: meaning(kind, cfg) });
-        match kind {
-            Kind::Piece(p) => {
-                out.push(p.clone());
-                cursor = end_after(text, &tokens, i + n - 1);
-                i += n;
-            }
-            Kind::AgentPrefix => {
-                // De hele rest is de taak (daarin worden geen andere commando's gezocht)
-                let task = clean_instruction(&text[tokens[i + n - 1].1..]);
-                if !task.is_empty() {
-                    out.push(Piece::Agent(task));
-                }
-                cursor = text.len();
-                i = tokens.len();
-            }
-            Kind::AiPrefix => {
-                // Beschrijving loopt tot het volgende commando of het einde
-                let start = tokens[i + n - 1].1;
-                let mut j = i + n;
-                while j < tokens.len() && match_at(j).is_none() {
-                    j += 1;
-                }
-                let stop = if j < tokens.len() { tokens[j].0 } else { text.len() };
-                let instr = clean_instruction(&text[start..stop]);
-                if !instr.is_empty() {
-                    out.push(Piece::AiClick(instr, How::Left));
-                }
-                cursor = stop;
-                i = j;
-            }
-        }
-    }
-    let rest = text[cursor..].trim();
-    if !rest.is_empty() {
-        out.push(Piece::Text(rest.to_string()));
-    }
-    (out, occ)
-}
-
-/// Vrije tekst (niet na commando- of schrijfwoord), volgens de gekozen herkenning.
-/// `judge` krijgt het tekststuk en de mogelijke commando's en geeft terug welke
-/// (indexen in de lijst) echt als commando bedoeld zijn; `None` = geen oordeel (fout).
-fn parse_free(text: &str, cfg: &Config, trig: &[Trigger], judge: &mut Judge) -> Vec<Piece> {
-    if cfg.command_detection == CommandDetection::Explicit {
-        let t = text.trim();
-        return if t.is_empty() { vec![] } else { vec![Piece::Text(t.to_string())] };
-    }
-    // "press enter" als los zinsdeel is altijd een toets, ook zonder dat het bij de eigen zinnen staat
-    let (text, keys) = plan::split_keys(text, cfg);
-    let mut out = match cfg.command_detection {
-        CommandDetection::Explicit | CommandDetection::Commands | CommandDetection::Phrases => parse_phrases(text, cfg, trig, None).0,
-        CommandDetection::Conversation => plan::conversation(text, cfg),
-        CommandDetection::Ai => {
-            let (pieces, occ) = parse_phrases(text, cfg, trig, None);
-            match if occ.is_empty() { None } else { judge(text, &occ) } {
-                Some(chosen) => {
-                    let allow: Vec<usize> = chosen.iter().filter_map(|&k| occ.get(k)).map(|o| o.start).collect();
-                    parse_phrases(text, cfg, trig, Some(&allow)).0
-                }
-                None => pieces,
-            }
-        }
-    };
-    out.extend(keys);
-    out
-}
-
-pub type Judge<'a> = dyn FnMut(&str, &[Occurrence]) -> Option<Vec<usize>> + 'a;
 
 /// Tekst na het commandowoord: er volgt altijd een commando.
-fn parse_command(text: &str, cfg: &Config, trig: &[Trigger], judge: &mut Judge) -> Vec<Piece> {
+fn parse_command(text: &str, cfg: &Config, trig: &[Trigger]) -> Vec<Piece> {
     let tokens = tokenize(text);
     if tokens.is_empty() {
         return vec![];
@@ -290,7 +175,7 @@ fn parse_command(text: &str, cfg: &Config, trig: &[Trigger], judge: &mut Judge) 
         Kind::Piece(p) => {
             let mut out = vec![p.clone()];
             let rest_start = end_after(text, &tokens, n - 1);
-            out.extend(parse_free(&text[rest_start..], cfg, trig, judge));
+            out.extend(parse_free(&text[rest_start..]));
             out
         }
         Kind::AiPrefix => {
@@ -307,11 +192,11 @@ fn parse_command(text: &str, cfg: &Config, trig: &[Trigger], judge: &mut Judge) 
 /// Zonder AI (voor tests en eenvoudig gebruik).
 #[cfg(test)]
 pub fn parse(text: &str, cfg: &Config) -> Vec<Piece> {
-    parse_from(text, cfg, Carry::None, &mut |_, _| None).0
+    parse_from(text, cfg, Carry::None).0
 }
 
 /// Ontleed een stuk herkende tekst. `carry` komt van het vorige stuk (zelfde opname).
-pub fn parse_from(text: &str, cfg: &Config, carry: Carry, judge: &mut Judge) -> (Vec<Piece>, Carry) {
+pub fn parse_from(text: &str, cfg: &Config, carry: Carry) -> (Vec<Piece>, Carry) {
     if cfg.command_detection == CommandDetection::Conversation {
         return (plan::conversation(text, cfg), Carry::None);
     }
@@ -358,14 +243,14 @@ pub fn parse_from(text: &str, cfg: &Config, carry: Carry, judge: &mut Judge) -> 
         let part = &text[s..e];
         let empty = clean_instruction(part).is_empty();
         match k {
-            Carry::None => out.extend(parse_free(part, cfg, &trig, judge)),
+            Carry::None => out.extend(parse_free(part)),
             Carry::Write => {
                 let t = clean_literal(part);
                 if !t.is_empty() {
                     out.push(Piece::Text(t));
                 }
             }
-            Carry::Command => out.extend(parse_command(part, cfg, &trig, judge)),
+            Carry::Command => out.extend(parse_command(part, cfg, &trig)),
         }
         // Alleen het laatste stuk telt: eindigde de tekst direct na "commando"/"schrijf"?
         next = if empty { k } else { Carry::None };
@@ -373,72 +258,15 @@ pub fn parse_from(text: &str, cfg: &Config, carry: Carry, judge: &mut Judge) -> 
     (out, next)
 }
 
-/// Vraag voor de AI: welke van de gemarkeerde zinnen zijn als commando bedoeld?
-pub fn ai_prompt(text: &str, occ: &[Occurrence]) -> String {
-    let mut marked = String::new();
-    let mut last = 0;
-    for (n, o) in occ.iter().enumerate() {
-        marked.push_str(&text[last..o.start]);
-        marked.push_str(&format!("[#{}]", n + 1));
-        last = o.start;
-    }
-    marked.push_str(&text[last..]);
-    let list: Vec<String> = occ
-        .iter()
-        .enumerate()
-        .map(|(n, o)| format!("#{}: \"{}\" = {}", n + 1, &text[o.start..o.end], o.meaning))
-        .collect();
-    format!(
-        "Someone is dictating with their voice. What they say is typed as text, but some phrases can also be voice \
-         commands for the computer. In the transcript below, each phrase that might be a command is marked with [#n] \
-         right before it.\n\nTranscript: \"{marked}\"\n\nPossible commands:\n{}\n\n\
-         For each one, decide whether the speaker meant it as a command, or as normal words that belong in the text \
-         they are writing. Tips: if the sentence would be broken or incomplete without the phrase, it is text \
-         (\"Can you send message to Bob?\" is text). Commands are usually said on their own, at the end, after a \
-         full sentence (\"Thanks, see you. Send message.\" ends with a command). When unsure, choose text.\n\
-         Answer with JSON only: {{\"decisions\": [{{\"n\": 1, \"why\": \"short reason\", \"command\": true or false}}]}}",
-        list.join("\n")
-    )
-}
-
-/// Leest {"decisions":[{"n":1,"command":true}]} of {"commands":[1,3]} -> indexen (vanaf 0).
-pub fn parse_ai_answer(answer: &str, count: usize) -> Option<Vec<usize>> {
-    let a = answer.find('{')?;
-    let b = answer.rfind('}')?;
-    let v: serde_json::Value = serde_json::from_str(answer.get(a..=b)?).ok()?;
-    if let Some(d) = v.get("decisions").and_then(|d| d.as_array()) {
-        let truthy = |x: Option<&serde_json::Value>| match x {
-            Some(serde_json::Value::Bool(b)) => *b,
-            Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes"),
-            _ => false,
-        };
-        return Some(
-            d.iter()
-                .filter(|e| truthy(e.get("command")))
-                .filter_map(|e| e.get("n").and_then(|n| n.as_u64()))
-                .filter(|&n| n >= 1 && (n as usize) <= count)
-                .map(|n| n as usize - 1)
-                .collect(),
-        );
-    }
-    let arr = v.get("commands")?.as_array()?;
-    Some(
-        arr.iter()
-            .filter_map(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.trim_start_matches('#').parse().ok())))
-            .filter(|&n| n >= 1 && (n as usize) <= count)
-            .map(|n| n as usize - 1)
-            .collect(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Deze tests gaan over de stand die commando's aan de zinnen herkent.
+    /// Tests voor de stand "Always text" (Explicit): vrije tekst wordt letterlijk getypt,
+    /// commando's alleen na het commandowoord. Deze woorden gebruiken de tests; zet ze
+    /// expliciet, zodat ze niet van de standaardinstellingen afhangen.
     fn cfg() -> Config {
-        let mut c = Config { command_detection: CommandDetection::Phrases, ..Config::default() };
-        // Deze woorden gebruiken de tests; zet ze expliciet, zodat ze niet van de standaardinstellingen afhangen.
+        let mut c = Config { command_detection: CommandDetection::Explicit, ..Config::default() };
         c.send_word = "send message".into();
         c.stop_word = "stop dictation".into();
         c.write_words = "write, schrijf".into();
@@ -447,28 +275,18 @@ mod tests {
     }
 
     #[test]
-    fn send_at_end() {
-        let cfg = cfg();
-        assert_eq!(
-            parse("Hi there, how are you? Send message.", &cfg),
-            vec![Piece::Text("Hi there, how are you?".into()), Piece::Send]
-        );
-    }
-
-    #[test]
-    fn command_in_middle() {
-        let cfg = cfg();
-        assert_eq!(
-            parse("First line, new line. Second line", &cfg),
-            vec![Piece::Text("First line".into()), Piece::Command(0), Piece::Text("Second line".into())]
-        );
-    }
-
-    #[test]
-    fn plain_text() {
+    fn free_text_is_typed_literally() {
         let cfg = cfg();
         assert_eq!(parse("Just text.", &cfg), vec![Piece::Text("Just text.".into())]);
-        assert_eq!(parse("Stop dictation", &cfg), vec![Piece::Stop]);
+        // Ook commando-achtige zinnen zijn zonder commandowoord gewoon tekst
+        assert_eq!(
+            parse("Hi there, how are you? Send message.", &cfg),
+            vec![Piece::Text("Hi there, how are you? Send message.".into())]
+        );
+        assert_eq!(
+            parse("First line, new line. Second line", &cfg),
+            vec![Piece::Text("First line, new line. Second line".into())]
+        );
     }
 
     #[test]
@@ -483,33 +301,10 @@ mod tests {
     fn comma_alternatives() {
         let mut cfg = cfg();
         cfg.send_word = "verstuur, vestuur , send".into();
-        cfg.stop_word = "stop dicteren,stop".into();
-        assert_eq!(parse("Hallo. Vestuur.", &cfg), vec![Piece::Text("Hallo.".into()), Piece::Send]);
-        assert_eq!(parse("Klaar, send", &cfg), vec![Piece::Text("Klaar".into()), Piece::Send]);
-        assert_eq!(parse("Stop.", &cfg), vec![Piece::Stop]);
-    }
-
-    #[test]
-    fn agent_task() {
-        let cfg = cfg();
-        assert_eq!(
-            parse("Hey computer, open Spotify and send message to Bob.", &cfg),
-            vec![Piece::Agent("open Spotify and send message to Bob".into())]
-        );
-    }
-
-    #[test]
-    fn ai_click() {
-        let mut cfg = cfg();
-        cfg.send_word = "verstuur".into();
-        assert_eq!(
-            parse("Klik op de stuur knop bij VS Code.", &cfg),
-            vec![Piece::AiClick("de stuur knop bij VS Code".into(), How::Left)]
-        );
-        assert_eq!(
-            parse("Hallo daar. Click on the send button, verstuur", &cfg),
-            vec![Piece::Text("Hallo daar.".into()), Piece::AiClick("the send button".into(), How::Left), Piece::Send]
-        );
+        // Alle alternatieven werken na het commandowoord
+        assert_eq!(parse("Commando verstuur.", &cfg), vec![Piece::Send]);
+        assert_eq!(parse("Commando vestuur.", &cfg), vec![Piece::Send]);
+        assert_eq!(parse("Commando send.", &cfg), vec![Piece::Send]);
     }
 
     #[test]
@@ -528,8 +323,7 @@ mod tests {
 
     #[test]
     fn command_word() {
-        let mut cfg = cfg();
-        cfg.command_detection = CommandDetection::Explicit;
+        let cfg = cfg();
         // Zonder commandowoord: alles tekst
         assert_eq!(parse("Thanks. Send message.", &cfg), vec![Piece::Text("Thanks. Send message.".into())]);
         assert_eq!(parse("Thanks. Command send message.", &cfg), vec![Piece::Text("Thanks.".into()), Piece::Send]);
@@ -539,8 +333,9 @@ mod tests {
         );
         // Onbekend commando -> agent (of Unknown)
         assert_eq!(parse("Command open Spotify.", &cfg), vec![Piece::Agent("open Spotify".into())]);
-        cfg.unknown_command_to_agent = false;
-        assert_eq!(parse("Command open Spotify.", &cfg), vec![Piece::Unknown("open Spotify".into())]);
+        let mut quiet = cfg.clone();
+        quiet.unknown_command_to_agent = false;
+        assert_eq!(parse("Command open Spotify.", &quiet), vec![Piece::Unknown("open Spotify".into())]);
         // "the command line" midden in een zin is tekst
         assert_eq!(parse("Use the command line", &cfg), vec![Piece::Text("Use the command line".into())]);
     }
@@ -548,72 +343,13 @@ mod tests {
     #[test]
     fn carry_over_pause() {
         let cfg = cfg();
-        let mut no = |_: &str, _: &[Occurrence]| None;
-        let (p, c) = parse_from("Hallo. Commando.", &cfg, Carry::None, &mut no);
+        let (p, c) = parse_from("Hallo. Commando.", &cfg, Carry::None);
         assert_eq!((p, c), (vec![Piece::Text("Hallo.".into())], Carry::Command));
-        let (p, c) = parse_from("Select all.", &cfg, c, &mut no);
+        let (p, c) = parse_from("Select all.", &cfg, c);
         assert_eq!((p, c), (vec![Piece::Command(1)], Carry::None));
-        let (_, c) = parse_from("Schrijf", &cfg, Carry::None, &mut no);
+        let (_, c) = parse_from("Schrijf", &cfg, Carry::None);
         assert_eq!(c, Carry::Write);
-        let (p, _) = parse_from("send message", &cfg, c, &mut no);
+        let (p, _) = parse_from("send message", &cfg, c);
         assert_eq!(p, vec![Piece::Text("send message".into())]);
-    }
-
-    #[test]
-    fn ai_decides() {
-        let mut cfg = cfg();
-        cfg.command_detection = CommandDetection::Ai;
-        let text = "I will send message to Bob. Thanks. Send message.";
-        let mut seen = 0;
-        let mut judge = |t: &str, occ: &[Occurrence]| {
-            seen = occ.len();
-            assert!(ai_prompt(t, occ).contains("[#2]Send message"));
-            assert_eq!(parse_ai_answer("{\"commands\": [2]}", occ.len()), Some(vec![1]));
-            parse_ai_answer(
-                "```json\n{\"decisions\": [{\"n\": 1, \"why\": \"part of sentence\", \"command\": false}, \
-                 {\"n\": 2, \"why\": \"on its own\", \"command\": true}]}\n```",
-                occ.len(),
-            )
-        };
-        let (p, _) = parse_from(text, &cfg, Carry::None, &mut judge);
-        assert_eq!(seen, 2);
-        assert_eq!(p, vec![Piece::Text("I will send message to Bob. Thanks.".into()), Piece::Send]);
-    }
-}
-
-#[cfg(test)]
-mod live_tests {
-    use super::*;
-
-    /// Echte AI-gok met de opgeslagen instellingen (Mistral-key). Klikt of typt niets.
-    #[test]
-    #[ignore]
-    fn ai_guess_real() {
-        let mut cfg = Config::load();
-        cfg.command_detection = CommandDetection::Ai;
-        cfg.vision_provider = crate::config::VisionProvider::Mistral;
-        cfg.send_word = "verstuur, send message".into();
-        let cases = [
-            ("Ik verstuur het pakketje morgen naar je toe.", false),
-            ("Oké, tot morgen. Verstuur.", true),
-            ("Can you send message to the team about the meeting?", false),
-            ("See you tomorrow, send message", true),
-            ("Je moet even klikken op de knop rechtsboven als je klaar bent.", false),
-            ("Please don't send message threads to the whole company anymore.", false),
-            ("Dat is alles voor vandaag, groetjes Alex. Verstuur", true),
-            ("Hoe verstuur ik een bestand via WeTransfer?", false),
-            ("Om het te openen moet je klik op het icoontje doen.", false),
-        ];
-        for (text, expect_cmd) in cases {
-            let mut judge = |seg: &str, occ: &[Occurrence]| {
-                let a = crate::api::vision(&cfg, &ai_prompt(seg, occ), &[]);
-                println!("   AI: {a:?}");
-                parse_ai_answer(&a.ok()?, occ.len())
-            };
-            let (p, _) = parse_from(text, &cfg, Carry::None, &mut judge);
-            let has_cmd = p.iter().any(|x| !matches!(x, Piece::Text(_)));
-            println!("{text:?} -> {p:?}");
-            assert_eq!(has_cmd, expect_cmd, "{text}");
-        }
     }
 }

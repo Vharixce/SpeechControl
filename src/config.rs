@@ -55,10 +55,6 @@ pub enum CommandDetection {
     Conversation,
     /// Alleen na het commandowoord; de rest is altijd tekst.
     Explicit,
-    /// Ook herkennen aan de ingestelde zinnen (zoals vroeger).
-    Phrases,
-    /// Zinnen herkennen en een AI laten beslissen of ze als commando of als tekst bedoeld zijn.
-    Ai,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -403,21 +399,32 @@ fn config_path() -> PathBuf {
     app_dir().join("config.json")
 }
 
+/// Oude configwaarden die anders het hele bestand onleesbaar maken, omzetten naar hun
+/// moderne equivalente voordat serde eroverheen loopt. Zo verliest niemand zijn instellingen.
+fn modernize_json(v: &mut serde_json::Value) {
+    let Some(obj) = v.as_object_mut() else { return };
+    // Oude bestanden kunnen providers noemen die er niet meer zijn (OpenAI/Claude);
+    // die zet je om naar Mistral.
+    for key in ["stt_provider", "tts_provider", "vision_provider"] {
+        let old = obj.get(key).and_then(|v| v.as_str()).unwrap_or("");
+        if matches!(old, "OpenAI" | "Claude") {
+            obj.insert(key.to_string(), serde_json::Value::String("Mistral".into()));
+        }
+    }
+    // De verwijderde herkenningsstanden Phrases/Ai mappen naar "Always text" (Explicit);
+    // zonder dit zou serde het hele bestand verwerpen en verliest men alle instellingen.
+    let mode = obj.get("command_detection").and_then(|v| v.as_str()).unwrap_or("");
+    if matches!(mode, "Phrases" | "Ai") {
+        obj.insert("command_detection".to_string(), serde_json::Value::String("Explicit".into()));
+    }
+}
+
 impl Config {
     pub fn load() -> Self {
         match std::fs::read_to_string(config_path()) {
             Ok(s) => {
-                // Oude bestanden kunnen providers noemen die er niet meer zijn (OpenAI/Claude);
-                // die zet je om naar Mistral, anders is het hele bestand onleesbaar.
                 let mut v: serde_json::Value = serde_json::from_str(&s).unwrap_or(serde_json::Value::Null);
-                if let Some(obj) = v.as_object_mut() {
-                    for key in ["stt_provider", "tts_provider", "vision_provider"] {
-                        let old = obj.get(key).and_then(|v| v.as_str()).unwrap_or("");
-                        if matches!(old, "OpenAI" | "Claude") {
-                            obj.insert(key.to_string(), serde_json::Value::String("Mistral".into()));
-                        }
-                    }
-                }
+                modernize_json(&mut v);
                 let mut c: Config = serde_json::from_value(v).unwrap_or_default();
                 c.migrate();
                 c
@@ -618,6 +625,20 @@ mod tests {
         custom.migrate();
         assert_eq!(custom.wake_phrase, "start listening");
         assert_eq!(custom.stop_word, "stop dictating");
+    }
+
+    #[test]
+    fn removed_detection_modes_map_to_always_text() {
+        let mut v = serde_json::json!({"command_detection": "Phrases"});
+        modernize_json(&mut v);
+        assert_eq!(v["command_detection"], "Explicit");
+        let mut v = serde_json::json!({"command_detection": "Ai", "tts_provider": "OpenAI"});
+        modernize_json(&mut v);
+        assert_eq!(v["command_detection"], "Explicit");
+        assert_eq!(v["tts_provider"], "Mistral");
+        let mut v = serde_json::json!({"command_detection": "Commands"});
+        modernize_json(&mut v);
+        assert_eq!(v["command_detection"], "Commands");
     }
 
     #[test]

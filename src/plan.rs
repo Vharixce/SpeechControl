@@ -511,7 +511,7 @@ fn segment(part: &str, cfg: &Config, forced: bool, writing: Option<&str>, ask: &
         return (p, carry);
     }
     // "..., and then press enter" en "stop dictating" aan het eind hangen nooit van de AI af
-    let (head, tail) = split_tail(part, cfg, true);
+    let (head, tail) = split_tail(part, cfg);
     let what = clean_instruction(part);
     let agent = |t: String| if cfg.unknown_command_to_agent { Piece::Agent(t) } else { Piece::Unknown(t) };
     let plan = ask(&prompt(head, cfg, forced, writing))
@@ -547,20 +547,14 @@ fn segment(part: &str, cfg: &Config, forced: bool, writing: Option<&str>, ask: &
     (pieces, Carry::None)
 }
 
-/// Voor de andere standen: "press enter" (met werkwoord, als los zinsdeel) is altijd een opdracht.
-/// Geeft de tekst ervoor en de opdrachten erna.
-pub fn split_keys<'t>(text: &'t str, cfg: &Config) -> (&'t str, Vec<Piece>) {
-    split_tail(text, cfg, false)
-}
-
-/// `own`: ook het verstuur- en stopwoord, als dat een los zinsdeel is.
-fn split_tail<'t>(text: &'t str, cfg: &Config, own: bool) -> (&'t str, Vec<Piece>) {
+/// Staart-opdrachten aan het eind van een zin ("..., and then press enter"); ook het
+/// verstuur- en stopwoord telt als los zinsdeel. Geeft de tekst ervoor en de opdrachten erna.
+fn split_tail<'t>(text: &'t str, cfg: &Config) -> (&'t str, Vec<Piece>) {
     let c = Ctx::new(text, cfg);
     let n = c.tok.len();
     for j in 0..n {
-        // In de standen waarin gewone spraak tekst is, moet er een leesteken of "then" voor staan
-        let least = if own { Edge::And } else { Edge::Comma };
-        if c.edge(j) < least || c.joins(j) || (j > 0 && c.skip_filler(j) != j) {
+        // Voor de staart moet een grens staan: "and"/"en", een leesteken of een zinsgrens
+        if c.edge(j) < Edge::And || c.joins(j) || (j > 0 && c.skip_filler(j) != j) {
             continue;
         }
         let mut out = Vec::new();
@@ -572,7 +566,7 @@ fn split_tail<'t>(text: &'t str, cfg: &Config, own: bool) -> (&'t str, Vec<Piece
             }
             let end = c.clause_end(i);
             let word = c.trig.iter().find(|(w, k)| {
-                own && w.len() == end - i && words_at(&c.tok, i, w) && matches!(k, Kind::Piece(Piece::Send | Piece::Stop))
+                w.len() == end - i && words_at(&c.tok, i, w) && matches!(k, Kind::Piece(Piece::Send | Piece::Stop))
             });
             match (direct::keys(&c.words(i, end)), word) {
                 (_, Some((_, Kind::Piece(p)))) if i == 0 || c.edge(i) >= Edge::Comma => out.push(p.clone()),
@@ -1149,16 +1143,6 @@ mod tests {
         let (p, carry) = parse("Type hello. Command performance was great.", &cfg(), Carry::None, None, &mut ai);
         assert_eq!(p, vec![t("hello."), Piece::Ignored("performance was great.".into())]);
         assert_eq!(carry, Carry::None);
-    }
-
-    #[test]
-    fn keys_in_other_modes() {
-        let c = cfg();
-        assert_eq!(split_keys("Press enter.", &c), ("", vec![k("enter")]));
-        assert_eq!(split_keys("See you tomorrow. Press enter.", &c), ("See you tomorrow.", vec![k("enter")]));
-        assert_eq!(split_keys("You have to press enter to continue.", &c).1, vec![]);
-        assert_eq!(split_keys("Enter.", &c).1, vec![]);
-        assert_eq!(split_keys("You copy it and press enter.", &c).1, vec![]);
     }
 
     /// Van stem tot opdracht: een Mistral-stem spreekt de zin in, die wordt herkend en ontleed. Doet niets op het scherm.

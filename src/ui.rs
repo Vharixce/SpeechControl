@@ -692,12 +692,6 @@ impl App {
                         CommandDetection::Explicit,
                         "Typing — type literally everything you say (commands only after the command word)",
                     );
-                    if matches!(c.command_detection, CommandDetection::Phrases | CommandDetection::Ai) {
-                        ui.label(
-                            RichText::new("This older mode is no longer offered in the list; choose one of the three modes above.")
-                                .weak(),
-                        );
-                    }
                 });
                 ui.end_row();
                 ui.label("");

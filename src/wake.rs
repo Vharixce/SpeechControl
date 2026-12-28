@@ -4,13 +4,13 @@
 
 use crate::audio::{self, Recorder, SAMPLE_RATE};
 use crate::commands::{alternatives, tokenize};
-use crate::config::SttProvider;
+use crate::config::{Config, SttProvider};
 use crate::engine::{Cmd, Shared};
 use crate::{api, win};
 use crossbeam_channel::Sender;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const FRAME: usize = (SAMPLE_RATE as usize * 30) / 1000; // 30 ms
 /// Pauze waarna een stuk spraak naar de herkenning gaat.
@@ -68,13 +68,18 @@ fn run(shared: Arc<Shared>, cmd_tx: Sender<Cmd>) {
     let mut voice_frames = 0usize;
     let mut silence_ms = 0u32;
     let mut warned_no_key = false;
+    // De configuratie hooguit twee keer per seconde verversen in plaats van bij elke
+    // loop-iteratie (ruim 30x/s) de hele Config te klonen; een instellingenwijziging is
+    // zo binnen een halve seconde merkbaar.
+    let mut cfg: Option<Config> = None;
+    let mut cfg_at = Instant::now();
     loop {
-        // Niet elke 200 ms de hele Config klonen als het luisteren toch uit staat
-        let cfg = {
+        if cfg.is_none() || cfg_at.elapsed() >= Duration::from_millis(500) {
             let c = shared.cfg.read().unwrap();
-            (c.always_listening || rec.is_some()).then(|| c.clone())
-        };
-        let Some(cfg) = cfg else {
+            cfg = (c.always_listening || rec.is_some()).then(|| c.clone());
+            cfg_at = Instant::now();
+        }
+        let Some(cfg) = cfg.as_ref() else {
             std::thread::sleep(Duration::from_millis(200));
             continue;
         };
@@ -83,7 +88,7 @@ fn run(shared: Arc<Shared>, cmd_tx: Sender<Cmd>) {
         let recording = shared.recording.load(Ordering::SeqCst);
         let has_job = shared.job.lock().unwrap().is_some();
         let jobs_running = shared.jobs.lock().unwrap().running;
-        let muted = shared.mic_muted(&cfg);
+        let muted = shared.mic_muted(cfg);
         let busy = recording || has_job || jobs_running || muted;
         if !cfg.always_listening || busy {
             if rec.is_some() {
@@ -147,7 +152,7 @@ fn run(shared: Arc<Shared>, cmd_tx: Sender<Cmd>) {
                 let segment = std::mem::take(&mut seg);
                 voice_frames = 0;
                 silence_ms = 0;
-                match api::transcribe(&cfg, audio::to_wav(&segment)) {
+                match api::transcribe(cfg, audio::to_wav(&segment)) {
                     Ok(text) => {
                         if heard(&text, &cfg.wake_phrase) && !shared.recording.load(Ordering::SeqCst) {
                             shared.log(format!("Heard \"{}\" – starting dictation", cfg.wake_phrase));

@@ -105,10 +105,13 @@ Instructies voor coding agents die aan dit project werken (Voice Control: Rust/e
   Regel 4 dekt zowel informatieve vragen als "gewoon praten tegen de assistent". Zonder
   `chat_questions` blijft de oude regel 3 ongewijzigd.
 - De UI bij *Command detection* biedt drie modi: **Computer commands** (`Commands`), **Chatting**
-  (`Conversation`) en **Typing** (`Explicit`). De oudere modi `Phrases` en `Ai` staan niet meer in de
-  lijst maar blijven in de code werken voor configs die ze nog gebruiken; de UI toont dan een
-  waarschuwing. Verwijder ze niet stilletjes uit de enum: oude configbestanden moeten blijven
-  deserialiseren.
+  (`Conversation`) en **Typing** (`Explicit`). De oudere modi `Phrases` en `Ai` zijn volledig
+  verwijderd (inclusief `commands::parse_phrases`, `Occurrence`, `ai_prompt`, `parse_ai_answer`,
+  de `Judge`-closure en `engine::judge`); oude configbestanden met die standen mapt
+  `config::modernize_json` bij het laden om naar `Explicit`, zodat serde het bestand blijft
+  lezen en niemand instellingen verliest. Vrije tekst na het commandowoord loopt via
+  `commands::parse_from`/`parse_command`; "hey computer" en AI-klikken in vrije tekst werken
+  alleen nog in de Commands-modus (via plan.rs).
 - Gemengde agent- en chatstappen blijven afzonderlijk en in volgorde. `needs_agent_sequence` stuurt
   reeksen met AI-werk en meerdere stappen, en macro's met een AI-klik, naar de taakworker; een losse
   `Agent` of `AiClick` gebruikt het directe asynchrone `submit_at`-pad. Statusvragen en stops worden

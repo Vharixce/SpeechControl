@@ -1716,7 +1716,7 @@ fn output_worker(shared: Arc<Shared>, rx: Receiver<OutJob>, cmd_tx: Sender<Cmd>)
             };
             plan::parse(&text, &cfg, carry, before.as_deref(), &mut ask)
         } else {
-            commands::parse_from(&text, &cfg, carry, &mut |seg, occ| judge(&shared, &cfg, seg, occ))
+            commands::parse_from(&text, &cfg, carry)
         };
         let pieces = contextualize_chat(
             pieces,
@@ -1789,26 +1789,6 @@ fn output_worker(shared: Arc<Shared>, rx: Receiver<OutJob>, cmd_tx: Sender<Cmd>)
             continue;
         }
         run_pieces(&shared, &cfg, pieces);
-    }
-}
-
-/// Laat de AI per gevonden zin beslissen of die als commando bedoeld was (stand "Guess with AI").
-fn judge(shared: &Shared, cfg: &Config, seg: &str, occ: &[commands::Occurrence]) -> Option<Vec<usize>> {
-    match api::vision(&cfg.for_vision(), &commands::ai_prompt(seg, occ), &[]) {
-        Ok(answer) => {
-            let r = commands::parse_ai_answer(&answer, occ.len());
-            if let Some(chosen) = &r {
-                for (k, o) in occ.iter().enumerate() {
-                    let as_cmd = if chosen.contains(&k) { "command" } else { "text" };
-                    shared.log(format!("AI guess: \"{}\" → {as_cmd}", &seg[o.start..o.end]));
-                }
-            }
-            r
-        }
-        Err(e) => {
-            shared.log(format!("AI guess failed ({e}), using the phrases"));
-            None
-        }
     }
 }
 
