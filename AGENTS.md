@@ -261,6 +261,13 @@ Instructies voor coding agents die aan dit project werken (Voice Control: Rust/e
   Log de Mistral-fout en laat de `done`-sender vallen, zodat wachtende agent- en chatvragen niet
   geblokkeerd raken. Houd de providermatches expliciet en test het foutpad via `cargo test speech::tests`
   zonder paid API-calls.
+- WAV-weergave in `win.rs` (`play_wav_sync`/`stop_sound`) gebruikt bewust de waveOut-API met
+  `WHDR_DONE`-polling en een globale stopvlag, niet `PlaySoundW` met `SND_SYNC`: een synchrone
+  PlaySoundW kan niet vanuit een andere thread worden gestopt, waardoor de Stop-knop en barge-in
+  Mistral-audio niet konden onderbreken. Zet dit niet terug naar PlaySoundW. Ook `CALLBACK_EVENT`
+  is onbruikbaar (winmm signaleert dat event ook bij WOM_OPEN/WOM_CLOSE); poll de `WHDR_DONE`-vlag.
+  De waveOut-handle wordt alleen aangeraakt door de thread die hem opende; `stop_sound` zet alleen
+  de vlag. Test handmatig met `cargo test playback_stop_and_completion -- --ignored --nocapture`.
 
 ## Verhoog de versie één keer per afgeronde taak
 

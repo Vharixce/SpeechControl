@@ -1,10 +1,15 @@
 //! Kleine Windows-hulpfuncties: focus, muis, toetsstatus, geluid.
 
 use crate::branding::DISPLAY_NAME;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, POINT};
-use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
+use windows_sys::Win32::Media::Audio::{
+    CALLBACK_NULL, HWAVEOUT, PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC, WAVEHDR, WAVEFORMATEX, WAVE_MAPPER, WHDR_DONE,
+    waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader, waveOutWrite,
+};
+use windows_sys::Win32::Media::MMSYSERR_NOERROR;
 use windows_sys::Win32::System::Diagnostics::Debug::Beep;
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -219,14 +224,137 @@ pub fn chime() {
     });
 }
 
-/// Speel een WAV-bestand (in geheugen) af; blokkeert tot het klaar of gestopt is.
-pub fn play_wav_sync(wav: &[u8]) {
+/// Seriëliseert het afspelen: er klinkt altijd hooguit één stem tegelijk.
+static PLAY_LOCK: Mutex<()> = Mutex::new(());
+/// Gezet zodra `stop_sound` is aangeroepen; de speler pollt dit en reset dan zelf
+/// zijn eigen waveOut-handle. De handle wordt bewust nóóit vanuit een andere thread
+/// aangeraakt: tegelijk resetten en sluiten gaf een use-after-free in winmm.
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Het fmt-chunk en de PCM-data uit een RIFF/WAVE-bestand.
+struct WavData<'a> {
+    format: WAVEFORMATEX,
+    pcm: &'a [u8],
+}
+
+/// Lees het formaat en de audio-data uit een WAV-bestand. Een data-chunk met grootte 0 of
+/// een grootte groter dan het bestand betekent "onbekend" en levert de rest van het bestand
+/// op (de header van Mistral is niet altijd correct; `fix_wav_header` herstelt dat meestal al).
+fn parse_wav(wav: &[u8]) -> Option<WavData<'_>> {
+    if wav.len() < 12 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12;
+    let mut format = None;
+    let mut pcm = None;
+    while pos + 8 <= wav.len() {
+        let id = [wav[pos], wav[pos + 1], wav[pos + 2], wav[pos + 3]];
+        let size = u32::from_le_bytes([wav[pos + 4], wav[pos + 5], wav[pos + 6], wav[pos + 7]]) as usize;
+        let body = pos + 8;
+        let available = wav.len() - body;
+        if &id == b"fmt " && (16..=available).contains(&size) {
+            let f = &wav[body..body + size];
+            format = Some(WAVEFORMATEX {
+                wFormatTag: u16::from_le_bytes([f[0], f[1]]),
+                nChannels: u16::from_le_bytes([f[2], f[3]]),
+                nSamplesPerSec: u32::from_le_bytes([f[4], f[5], f[6], f[7]]),
+                nAvgBytesPerSec: u32::from_le_bytes([f[8], f[9], f[10], f[11]]),
+                nBlockAlign: u16::from_le_bytes([f[12], f[13]]),
+                wBitsPerSample: u16::from_le_bytes([f[14], f[15]]),
+                cbSize: 0,
+            });
+        } else if &id == b"data" {
+            // Grootte 0 of groter dan het bestand betekent "onbekend": neem de rest
+            // (precies wat fix_wav_header in de header herstelt).
+            let take = if size == 0 || size > available { available } else { size };
+            pcm = Some(&wav[body..body + take]);
+            break;
+        }
+        if size > available {
+            break;
+        }
+        pos = body + size + (size & 1);
+    }
+    Some(WavData { format: format?, pcm: pcm? })
+}
+
+/// Lees de flags van een WAVEHDR die de driver ondertussen bijwerkt. WAVEHDR is
+/// packed(1), dus een referentie naar het veld mag niet; lees de bytes afzonderlijk
+/// (volatile) en zet ze weer tot een u32.
+fn wave_hdr_flags(header: &WAVEHDR) -> u32 {
     unsafe {
-        PlaySoundW(wav.as_ptr() as *const u16, std::ptr::null_mut(), SND_MEMORY | SND_SYNC | SND_NODEFAULT);
+        let p = std::ptr::addr_of!(header.dwFlags) as *const u8;
+        u32::from_le_bytes([
+            std::ptr::read_volatile(p),
+            std::ptr::read_volatile(p.add(1)),
+            std::ptr::read_volatile(p.add(2)),
+            std::ptr::read_volatile(p.add(3)),
+        ])
     }
 }
 
+/// Speel een WAV-bestand (in geheugen) af; blokkeert tot het klaar is of door
+/// `stop_sound()` is afgebroken.
+///
+/// Dit gebruikt de waveOut-API in plaats van PlaySoundW met SND_SYNC. Een synchrone
+/// PlaySoundW draait op de aanroepende thread en Windows laat een PlaySoundW(null) vanuit
+/// een ándere thread die niet onderbreken — daardoor deed de Stop-knop niets tijdens het
+/// voorlezen van Mistral-audio. Hier pollt de speler een stopvlag en reset hij zijn eigen
+/// waveOut-handle, zodat `stop_sound()` vanuit elke thread werkt.
+pub fn play_wav_sync(wav: &[u8]) {
+    let Some(parsed) = parse_wav(wav) else {
+        // Onherkenbaar formaat: val terug op de oude manier (dan is stoppen niet mogelijk).
+        unsafe {
+            PlaySoundW(wav.as_ptr() as *const u16, std::ptr::null_mut(), SND_MEMORY | SND_SYNC | SND_NODEFAULT);
+        }
+        return;
+    };
+    if parsed.pcm.is_empty() {
+        return;
+    }
+    // Eén stem tegelijk; een tweede speler wacht tot de eerste klaar is.
+    let _guard = PLAY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    STOP_REQUESTED.store(false, Ordering::SeqCst);
+    unsafe {
+        let mut hwo: HWAVEOUT = std::ptr::null_mut();
+        if waveOutOpen(&mut hwo, WAVE_MAPPER, &parsed.format, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR {
+            // Geen waveOut beschikbaar: val terug op de oude manier (niet onderbreekbaar).
+            PlaySoundW(wav.as_ptr() as *const u16, std::ptr::null_mut(), SND_MEMORY | SND_SYNC | SND_NODEFAULT);
+            return;
+        }
+        let mut header = WAVEHDR {
+            lpData: parsed.pcm.as_ptr() as *mut u8,
+            dwBufferLength: parsed.pcm.len() as u32,
+            ..Default::default()
+        };
+        let cb = std::mem::size_of::<WAVEHDR>() as u32;
+        if waveOutPrepareHeader(hwo, &mut header, cb) == MMSYSERR_NOERROR {
+            if waveOutWrite(hwo, &mut header, cb) == MMSYSERR_NOERROR {
+                // Wacht tot de driver het stuk heeft afgerond (WHDR_DONE) of reset.
+                // Een CALLBACK_EVENT is hier onbruikbaar: winmm signaleert dat event ook bij
+                // WOM_OPEN en WOM_CLOSE, niet alleen als een buffer klaar is.
+                loop {
+                    if wave_hdr_flags(&header) & WHDR_DONE != 0 {
+                        break;
+                    }
+                    if STOP_REQUESTED.load(Ordering::SeqCst) {
+                        waveOutReset(hwo);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            waveOutUnprepareHeader(hwo, &mut header, cb);
+        }
+        waveOutClose(hwo);
+    }
+}
+
+/// Stop de lopende playback, vanuit elke thread. De speler merkt de vlag binnen
+/// 15 ms op en breekt dan zelf af; de waveOut-handle blijft daardoor altijd in
+/// handen van de thread die hem heeft geopend.
 pub fn stop_sound() {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+    // Ook een eventuele playback via het PlaySoundW-fallbackpad stoppen.
     unsafe {
         PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0);
     }
@@ -304,4 +432,112 @@ pub fn fix_wav_header(mut wav: Vec<u8>) -> Vec<u8> {
         pos += 8 + size + (size & 1);
     }
     wav
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bouw een minimale RIFF/WAVE met een fmt-chunk (PCM, mono, 16 kHz, 16 bit) en een
+    /// data-chunk waarvan de opgegeven grootte `declared` is (mag liegen).
+    fn riff_with_data_size(declared: u32, pcm: &[u8]) -> Vec<u8> {
+        let mut w = Vec::new();
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&0u32.to_le_bytes());
+        w.extend_from_slice(b"WAVE");
+        w.extend_from_slice(b"fmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&16000u32.to_le_bytes());
+        w.extend_from_slice(&32000u32.to_le_bytes());
+        w.extend_from_slice(&2u16.to_le_bytes());
+        w.extend_from_slice(&16u16.to_le_bytes());
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&declared.to_le_bytes());
+        w.extend_from_slice(pcm);
+        w
+    }
+
+    #[test]
+    fn parse_wav_reads_format_and_data() {
+        let pcm = vec![0u8; 3200];
+        let wav = riff_with_data_size(pcm.len() as u32, &pcm);
+        let parsed = parse_wav(&wav).expect("geldige WAV moet parsen");
+        // WAVEFORMATEX is packed(1): velden eerst waardekopiëren, want assert_eq
+        // neemt referenties en die mogen niet naar packed velden wijzen.
+        let (tag, channels, rate, bits) = (
+            parsed.format.wFormatTag,
+            parsed.format.nChannels,
+            parsed.format.nSamplesPerSec,
+            parsed.format.wBitsPerSample,
+        );
+        assert_eq!(tag, 1);
+        assert_eq!(channels, 1);
+        assert_eq!(rate, 16000);
+        assert_eq!(bits, 16);
+        assert_eq!(parsed.pcm.len(), 3200);
+    }
+
+    #[test]
+    fn parse_wav_takes_rest_when_data_size_lies() {
+        let pcm = vec![1u8; 100];
+        // Mistral stuurt soms "onbekend" (0) of een te grote grootte in de header.
+        for declared in [0, u32::MAX] {
+            let wav = riff_with_data_size(declared, &pcm);
+            let parsed = parse_wav(&wav).expect("WAV met liegende data-grootte moet parsen");
+            assert_eq!(parsed.pcm.len(), 100, "declared={declared} moet de rest van het bestand opleveren");
+        }
+    }
+
+    #[test]
+    fn parse_wav_rejects_non_riff() {
+        assert!(parse_wav(b"geen wav").is_none());
+        assert!(parse_wav(&[]).is_none());
+    }
+
+    #[test]
+    fn parse_wav_reads_own_to_wav_output() {
+        let wav = crate::audio::to_wav(&vec![0.0f32; 1600]);
+        let parsed = parse_wav(&wav).expect("eigen to_wav-output moet parsen");
+        let (channels, rate, bits) = (
+            parsed.format.nChannels,
+            parsed.format.nSamplesPerSec,
+            parsed.format.wBitsPerSample,
+        );
+        assert_eq!(channels, 1);
+        assert_eq!(rate, crate::audio::SAMPLE_RATE);
+        assert_eq!(bits, 16);
+        assert_eq!(parsed.pcm.len(), 1600 * 2);
+    }
+
+    /// Handmatige test op een echte pc, draai met:
+    /// cargo test playback_stop_and_completion -- --ignored --nocapture
+    /// Deel 1: een stuk van 1 seconde moet ook echt ongeveer 1 seconde duren.
+    /// Deel 2: een stuk van 5 seconden moet na 0,4 s door stop_sound() afgebroken worden.
+    /// Bewust één test: de gedeelde stopvlag en PLAY_LOCK maken parallelle tests onbetrouwbaar.
+    #[test]
+    #[ignore = "speelt echte audio af via de standaardapparaten"]
+    fn playback_stop_and_completion() {
+        // Deel 1: natuurlijke afsluiting.
+        let wav = crate::audio::to_wav(&vec![0.0f32; crate::audio::SAMPLE_RATE as usize]);
+        let start = Instant::now();
+        play_wav_sync(&wav);
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(900), "te vroeg klaar: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(4), "te laat klaar: {elapsed:?}");
+
+        // Deel 2: onderbreken via stop_sound().
+        let wav = crate::audio::to_wav(&vec![0.0f32; (crate::audio::SAMPLE_RATE * 5) as usize]);
+        let start = Instant::now();
+        let player = std::thread::spawn(move || play_wav_sync(&wav));
+        std::thread::sleep(Duration::from_millis(400));
+        stop_sound();
+        player.join().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "stop_sound moet de playback direct afbreken, duurde {:?}",
+            start.elapsed()
+        );
+    }
 }
